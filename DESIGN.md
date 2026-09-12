@@ -1,0 +1,394 @@
+# Black Hole Ray Tracer — Design Notes / Brainstorm
+
+Status: pre-code brainstorming. Nothing implemented yet. This file is meant to be
+edited as decisions get made — treat the "Open Questions" section at the bottom
+as the current TODO-for-discussion, and the phased roadmap as the plan of record
+once we agree on it.
+
+## 1. Vision
+
+A CUDA/C++ (no third-party physics/math/rendering libraries, standard library
+only where possible) ray tracer that renders one to three black holes with
+physically-motivated light bending, an accretion disk, a lensed starfield
+background, and — as a stretch — small bodies that can be perturbed and
+eventually fall in. Real-time-ish is the dream; a correct offline renderer is
+the realistic first milestone.
+
+## 2. Core rendering physics
+
+- **Backward ray tracing**: for each pixel, shoot a ray from the camera
+  *backward in time* and integrate it as a **null geodesic** through curved
+  spacetime until it hits something (disk, horizon, escapes to the
+  background). This is the only tractable approach — forward-tracing photons
+  from sources would never converge on the camera.
+- **Metric**: **decided — build Kerr-general from day one**, with spin `a`
+  as a per-black-hole parameter. Validate the implementation at `a = 0`
+  first, where it must reduce to the known Schwarzschild lensing/Einstein
+  ring result — that's your correctness check before trusting nonzero spin.
+  Building Kerr-general code up front costs more early (Boyer-Lindquist/
+  Kerr-Schild machinery, spin-axis orientation per hole) but avoids a
+  throwaway rewrite, and most of the visually "interesting" stuff (asymmetric
+  shadow, frame dragging, ISCO shift) needs it anyway.
+- **Coordinates**: Schwarzschild coordinates blow up at the horizon
+  (coordinate singularity at r = rs). Use **Kerr-Schild** (horizon-penetrating)
+  coordinates instead once rays need to approach/cross the horizon — avoids
+  numerical blow-up and is the natural choice once you add a second metric
+  (Kerr) anyway.
+- **Integrator**: RK4 with fixed step is a fine starting point; move to
+  adaptive step size (RKF45 / Dormand-Prince) once you need speed and
+  stability near the photon sphere, where curvature is highest and naive
+  fixed-step RK4 either wastes steps far away or blows up close in.
+- **Conserved quantities as a correctness check**: energy E and angular
+  momentum L (and the Carter constant for Kerr) are conserved along a
+  geodesic. Recompute them each step and watch for drift — a cheap built-in
+  regression test for your integrator, and useful for adaptive step-size
+  control (shrink step when drift exceeds a threshold).
+- **Per-ray termination conditions**: captured by horizon (paint black),
+  hit accretion disk (shade it), hit background sphere/starfield, or escaped
+  (max radius / max steps cutoff).
+
+## 3. Multiple black holes (2–3)
+
+Important reality check: there is **no exact closed-form multi-black-hole
+metric** in general relativity. Binary/trinary black hole spacetimes are
+normally solved by full numerical relativity (discretizing and evolving the
+Einstein field equations on a grid — BSSN/ADM formalism) — that's a
+research-lab-scale problem (LIGO-adjacent), not a side project.
+
+**Decided: superposition approximation.** It's the right cost/rigor trade-off
+for this project — physically an approximation rather than a hack, and
+avoids turning this into a numerical-relativity research project.
+
+Practical options, cheapest to most rigorous, for reference:
+
+1. **Superposition approximation** (recommended starting point): treat each
+   black hole's field independently (each contributes its own Schwarzschild/
+   Kerr-Schild metric perturbation on top of flat spacetime) and sum the
+   contributions when integrating a ray or particle. Physically this is only
+   valid in the well-separated, weak-field-between-them regime, but visually
+   it holds up well and is still "doing GR," just an approximation to it
+   rather than a numerology hack. This is the standard trick used by hobbyist
+   and even some scientific-visualization renderers for multi-body lensing.
+2. **Effective potential ray marching**: integrate step by step and at each
+   point sum the acceleration/curvature contribution of each hole — same idea
+   as (1) but framed as an N-body-style loop over sources per integration
+   step. This is really the implementation shape of (1).
+3. **Full numerical relativity**: physically correct, but out of scope —
+   mentioned for completeness, not recommended.
+
+The black holes' own **orbital motion** around each other (if you want them
+to visibly orbit/inspiral) is a separate, much easier problem: treat them as
+point masses and integrate their trajectories with **Newtonian or
+post-Newtonian (PN) two/three-body mechanics**. Their motion doesn't need
+full NR — only the field *light and matter move through* needs the
+relativistic treatment above. A PN inspiral term also gives you a physically
+motivated reason for them to slowly spiral together over simulated time
+(gravitational-wave energy loss), which is a nice animation driver without
+needing to simulate GW physics itself.
+
+Multi-BH lensing is also where the visuals get genuinely more interesting
+than a single hole: overlapping Einstein rings, caustics, and multiple
+background images — this is a good payoff to call out to yourself for
+motivation.
+
+## 4. Accretion disk: flat analytic vs. simulated particles
+
+Two tracks, not mutually exclusive:
+
+- **Analytic thin disk** (recommended first): a flat annulus between the
+  **ISCO** (innermost stable circular orbit — depends on mass and spin) and
+  some outer radius. Temperature falls off with radius roughly like a
+  Shakura–Sunyaev / Novikov–Thorne profile (T(r) ∝ r^-3/4-ish with an inner
+  correction), map temperature to a blackbody RGB color, and apply Doppler
+  beaming + gravitational redshift (see below). This is what produces the
+  iconic tilted, asymmetrically-bright ring look (Interstellar / EHT style)
+  for very little cost — you already have the geodesic integrator, you just
+  need "did this ray cross the disk plane" at each step.
+- **Particle/volumetric disk** (stretch goal): a swarm of orbiting
+  particles/clumps, rendered by accumulating emission along the ray through a
+  volume rather than a single plane intersection. Buys you turbulence, spiral
+  arms, clumpiness, and a natural way for infalling planets to visually merge
+  into the disk. Meaningfully more expensive (needs its own N-body/fluid-ish
+  update pass plus volumetric integration during ray marching).
+
+Either way: because of strong lensing, a ray can cross the disk plane
+**multiple times** (you see the disk "behind" and even wrapped over/under the
+black hole — this is literally the photon-ring structure). Check for
+plane-crossing at every integration step, not just once, or you'll silently
+lose the higher-order images that make the render look right.
+
+## 5. Background: starfield / galaxy
+
+- A distant sphere (skybox) of procedural stars (or a loaded galaxy texture)
+  that escaping rays sample. Once geodesic integration works, lensing of this
+  background (Einstein rings, duplicated/smeared star images, shifted
+  positions) falls out for free — it's a good visual correctness check.
+- Optional: tint/shift star colors along the ray by the accumulated
+  redshift/blueshift, same machinery as the disk.
+
+## 6. Physical effects checklist (what's easy to forget)
+
+Already on your radar: light bending, redshift.
+
+Worth adding to the list, roughly in order of "bang for buck":
+
+- **Doppler beaming/boosting** on the disk — the approaching side is
+  brighter and blue-shifted, the receding side dimmer and red-shifted. Huge
+  visual contributor, cheap once the disk exists (relativistic aberration +
+  intensity boost ∝ Doppler factor to the 3rd or 4th power).
+- **Photon sphere / photon ring / higher-order lensed images** — not a
+  separate feature to build, but a *thing to verify* once geodesics work:
+  you should see thin bright rings of repeated/compressed disk images right
+  at the shadow's edge (this is literally what the EHT M87/Sgr A* images
+  show).
+- **ISCO** — use it to set the disk's inner edge physically instead of an
+  arbitrary radius; it moves inward for prograde spin, outward for
+  retrograde, which is a nice visible consequence of adding Kerr.
+- **Event horizon shadow shape** — for Kerr, the shadow is asymmetric/
+  "D-shaped," not a circle. Good validation target once spin is in.
+- **Frame dragging / ergosphere** (Kerr only) — visibly skews the disk and
+  lensing asymmetrically; it's how you "see" spin beyond just the shadow
+  shape.
+- **Relativistic aberration of the starfield from camera motion** — if the
+  camera itself moves at a meaningful fraction of c (e.g., a ship orbiting
+  close in), stars bunch up forward. Separate from gravitational lensing but
+  cheap to add with the same math.
+- **Time dilation** — a nice, easy secondary readout: show proper time vs.
+  coordinate time for a falling probe/clock. Doesn't require new rendering,
+  just exposing a number you already compute.
+- **Tidal forces / spaghettification** — an approximate visual stretch of an
+  infalling object as it nears the hole; doesn't need full geodesic
+  deviation, a cheap radius-dependent stretch factor sells it fine.
+- **Multi-BH caustics / multiple images** — already mentioned in §3, but
+  worth calling out as the visual reward for going beyond one hole.
+- **Numerical robustness near the horizon** — not a "physical" effect but a
+  practical must: horizon-penetrating coordinates + step-size clamping so
+  rays don't diverge/NaN right where the interesting pixels are.
+
+Lower priority / cosmetic stretch: relativistic jets from the poles, a
+corona, gravitational-wave visualization for an inspiraling pair. Fun, not
+essential.
+
+## 7. Orbiting bodies / infalling planets
+
+Scoped sensibly, this is not too ambitious:
+
+- Treat small bodies as **test particles** — they respond to the black
+  hole(s)' gravity but don't need to gravitationally affect the holes or
+  each other with any precision. That removes the need for a "real" N-body
+  GR solve.
+- Two fidelity levels, pick based on how close they get to a hole:
+  - Far away: plain Newtonian orbit integration (leapfrog/Verlet), optionally
+    with a post-Newtonian precession correction for flavor.
+  - Close in: switch the same body to a full **timelike geodesic**
+    integration (same integrator infrastructure as the light rays, just a
+    massive-particle geodesic instead of a null one) — nice architectural
+    reuse: one generic "integrate a geodesic" routine parameterized by
+    null-vs-timelike.
+- Falling-in behavior: once a body crosses a capture radius/horizon, remove
+  it (or play a tidal-disruption/spaghettification effect first) and
+  optionally feed a brightness flash into the disk at that radius.
+- This is naturally a phase-2/3 feature, not MVP — get one static black hole
+  rendering correctly first.
+
+## 8. Software / technical architecture
+
+**Language & constraint interpretation**: C++ + CUDA. "No prebuilt solution
+libraries, standard library only" is read as: no third-party physics/math/
+rendering frameworks (no OptiX, no GLM, no existing geodesic-tracer code) —
+write your own vec3/vec4/mat4, your own RK4/RKF45 integrator, your own
+blackbody-to-RGB mapping. The C++ STL and the CUDA runtime/toolchain
+themselves are fair game (they're the standard library for this platform).
+
+**Decided: real-time, via CUDA + OpenGL interop.** CUDA cannot put pixels on
+screen by itself — there's no window concept in the CUDA runtime — so a thin
+presentation layer is a justified exception to "standard library only":
+
+- **Windowing/input: GLFW.** Tiny (a handful of files), does only window
+  creation, an OpenGL context, and input callbacks (keyboard/mouse for a
+  fly-camera) — it doesn't touch rendering or physics, so it doesn't
+  compromise the "no rendering/physics libraries" goal. SDL2 is an equally
+  valid alternative if you end up wanting audio/gamepad/etc. later; GLFW is
+  the more minimal choice for "just a window."
+- **Display: OpenGL**, via CUDA-GL interop. Pattern (this is the same shape
+  as NVIDIA's own `simpleCUDA2GL` sample, so it's well-trodden):
+  1. Create a GL pixel buffer object (PBO) or texture, sized to the render
+     resolution.
+  2. Register it with CUDA once via `cudaGraphicsGLRegisterBuffer`/
+     `RegisterImage`.
+  3. Each frame: `cudaGraphicsMapResources` → get a device pointer → your
+     render kernel writes pixels directly into it → `cudaGraphicsUnmapResources`.
+  4. OpenGL blits it to the screen as a fullscreen textured quad (a couple
+     dozen lines of GL, no scene graph needed).
+  - Vulkan interop was considered and rejected for now: much more explicit
+    boilerplate (external memory/semaphore setup) for no real benefit at
+    this scale — revisit only if a specific need shows up later.
+- **GL function loading**: not needed for now — the display path only does a
+  texture upload and a fullscreen textured quad, which is plain OpenGL 1.1
+  (`glTexImage2D`/`glTexSubImage2D` + immediate-mode quad), available
+  directly from `libGL` with no extension loading. Revisit (e.g. add GLAD)
+  only if a later phase needs a shader-based blit.
+- **Dev-environment finding (WSL2)**: this machine's Linux side only has
+  **software Mesa GL/Vulkan** (`llvmpipe`/`lavapipe` — no NVIDIA GL or Vulkan
+  ICD is registered here); only CUDA gets real GPU access, via `/dev/dxg`.
+  True zero-copy `cudaGraphicsGLRegisterBuffer` interop needs an
+  NVIDIA-backed GL context, which isn't present. Pragmatic fix, adopted for
+  now: CUDA renders on the real GPU as normal, then an explicit
+  `cudaMemcpy` (device → pinned host buffer) feeds a plain
+  `glTexSubImage2D` upload + textured-quad blit. That extra copy is ~8 MB at
+  1080p — negligible next to the geodesic-marching compute cost — and this
+  path works identically whether the GL backend ends up being software or a
+  real NVIDIA driver (e.g. a native Linux/Windows build later). Revisit true
+  interop only if profiling ever shows the copy actually matters.
+
+**Suggested module layout**:
+
+```
+math/       vec3/vec4/mat4, quaternion — header-only, callable from host+device
+metric/     Kerr-general metric (spin a per hole, a=0 reduces to Schwarzschild),
+            superposed multi-BH field, geodesic right-hand-side functions
+integrator/ generic ODE integrator (RK4, adaptive RKF45/Dormand-Prince),
+            shared by null (light) and timelike (massive particle) geodesics
+scene/      BH parameters (mass, spin, position, velocity), disk params,
+            background/starfield, orbiting bodies
+render/     CUDA kernels: ray generation from camera, geodesic marching loop,
+            disk/horizon/background intersection & shading, redshift/Doppler
+            color mapping
+display/    GLFW window/context/input, GL PBO or texture, CUDA-GL interop
+            glue, fullscreen-quad blit
+sim/        orbital integrator for BH-BH motion (PN two/three-body) and for
+            planet test particles
+io/         optional frame/screenshot dump (PPM), plain-text scene config
+            loader (hand-rolled, skip a JSON library)
+app/        main loop, camera control, orchestration
+```
+
+**Precision — a concrete risk to test early, specific to the 3050 Ti**: the
+earlier plan of "just use `double` for all geodesic integration" is in
+tension with real-time on this GPU. Consumer Ampere (the 3050 Ti included)
+has very weak FP64 throughput — roughly 1/32–1/64 of its FP32 rate, by
+design (that headroom is reserved for the datacenter parts) — so naively
+running the whole integrator in double could be a real bottleneck, not just
+a style choice. Plan to test this empirically in Phase 0/1 rather than
+assume it:
+  - Try float32 first for the bulk of the march (Kerr-Schild form is more
+    numerically well-behaved than Boyer-Lindquist near the horizon, which
+    helps float32 survive further in).
+  - Fall back to double only for the close-approach region (near the photon
+    sphere/horizon) where curvature and step-size sensitivity are highest —
+    a mixed-precision integrator, not an all-or-nothing choice.
+  - Keep this as an explicit, measured decision (profile it) rather than
+    guessing.
+
+**Performance shape for real-time on a 3050 Ti** (mobile Ampere, compute
+capability 8.6, typically 4 GB VRAM — compute-bound here, not memory-bound):
+one CUDA thread per pixel doing the full geodesic march is the standard
+architecture for this kind of renderer and a fine starting point. Concrete
+levers, roughly in the order you'll want them:
+  1. **Adaptive step size** (RKF45/Dormand-Prince) — most rays spend most of
+     their length in weak-field space where large steps are safe; only
+     shrink steps near strong curvature.
+  2. **Early termination** — stop the moment a ray is captured, hits the
+     disk, or exceeds an escape radius; don't march a fixed step count.
+  3. **A hard max-step cap** with a defined fallback (treat as escaped) —
+     bounds worst-case per-pixel cost so one stubborn ray near the photon
+     sphere can't spike frame time.
+  4. **Dynamic resolution scaling** — render at a reduced internal
+     resolution while the camera is moving, snap to full resolution (and
+     optionally accumulate jittered samples across a few still frames for
+     free antialiasing) once the camera stops. This is the single biggest
+     lever if strong-field pixels turn out to dominate cost.
+  5. Treat 1080p/60 as the target but 1080p/30 (with full-res on a static
+     camera) as a perfectly good fallback — a mobile 3050 Ti is not a large
+     compute budget, and the physics correctness matters more than hitting
+     60 everywhere.
+  6. Plain per-frame kernel launches are fine at this scale; no need for
+     persistent-kernel tricks.
+
+## 9. Suggested phased roadmap
+
+0. **Display pipeline de-risk**: GLFW window + GL context + CUDA-GL interop
+   rendering a trivial CUDA-generated test pattern (gradient, moving noise)
+   in real time. No physics yet — just prove the plumbing (interop, input,
+   frame loop) works before any geodesic code exists.
+1. Math + adaptive integrator scaffolding + Kerr-general metric (spin `a`
+   per hole). Single black hole at `a = 0`, plain silhouette + lensed
+   starfield background, no disk yet. Verify an Einstein ring appears
+   correctly — this is the "does the physics work" milestone. Also where you
+   run the float-vs-double precision experiment from §8.
+2. Turn on nonzero spin on the same single hole: verify the shadow becomes
+   asymmetric and frame dragging visibly skews the lensing.
+3. Add the analytic thin accretion disk: spin-dependent ISCO for the inner
+   edge, blackbody color, gravitational redshift.
+4. Add Doppler beaming/boosting on the disk; verify asymmetric brightness.
+5. Multiple black holes via superposition, static positions first (no
+   orbital motion yet) — verify multi-body lensing/caustics look plausible.
+6. Orbital dynamics for the black holes themselves (2–3 body, optionally PN
+   inspiral) — the field now moves, dynamic resolution scaling (§8) starts
+   to matter since the camera/scene is rarely static.
+7. Small orbiting bodies/planets as timelike test-particle geodesics,
+   including falling-in behavior.
+8. Stretch: particle/volumetric disk, jets, tidal-disruption visuals.
+
+## 10. Decisions made
+
+- Real-time rendering, via CUDA + OpenGL interop (GLFW for window/input).
+- Multi-BH gravity: superposition approximation (not full numerical
+  relativity).
+- Kerr-general metric from the start (validated at `a = 0` against
+  Schwarzschild), rather than a Schwarzschild-only throwaway first pass.
+
+## 11. Open questions (revisit as needed)
+
+- **Frame-rate target**: 1080p/60 as the goal with 1080p/30 as an accepted
+  fallback (per §8) — currently far off (see §12); revisit once perf work
+  has actually happened.
+
+## 12. Phase 1 results (measured, not projected)
+
+Built: Kerr-general geodesic integration in Kerr-Schild coordinates
+(Hamiltonian form, finite-difference metric derivatives — see
+`metric/geodesic.hpp` and `docs/kerr_schild_derivatives.md` for the deferred
+analytic-derivative path), a proper static-observer tetrad for the camera,
+fixed-step RK4 with a distance-scaled step heuristic, and a procedural
+lensed grid + starfield background. No disk yet.
+
+**Correctness — validated visually, looks right:**
+- `a = 0`: perfectly circular shadow, background grid bending sharply near
+  it, and a dense compressed bundle of wrapped grid images right at the
+  edge — the photon-ring signature (multiple higher-order lensed images
+  piling up at the critical curve), exactly what falling out "for free" from
+  a correct integrator was supposed to look like (§4/§6). Background stars
+  near the shadow are visibly stretched into arcs, consistent with lensing
+  magnification diverging near the critical curve.
+- `a = 0.9`, viewed pole-on: shadow stays circular (correct — axisymmetry
+  is preserved looking down the spin axis) but the lensed grid pattern
+  visibly swirls compared to the mirror-symmetric `a=0` case — frame
+  dragging measurably changing the geodesics. Viewed side-on the shadow
+  shows the beginnings of the expected asymmetry, though a clean, clearly-
+  oriented D-shape screenshot wasn't captured yet (needs a camera pose with
+  the spin axis vertical in frame; try it live with `[`/`]` + mouse-look
+  rather than the `BH_CAM_*` env vars used for this batch test).
+
+**Performance — measured, and it's the real headline finding:** ~0.08-0.09
+fps (≈12.5s/frame) at 1280×720 with `Real = double`. This is 2-3 orders of
+magnitude off the 30-60fps real-time target from §8, on this dev machine
+(mobile RTX 3050 Ti under WSL2). Ran the float-vs-double experiment flagged
+in §8 while investigating: switching `Real` to `float` gave only a ~2x
+speedup (0.17 fps) with no visible image degradation at this scene scale.
+**Conclusion: precision was not the bottleneck.** The dominant cost is
+sheer step count — up to `kMaxSteps=4000` RK4 steps per pixel, each doing 4
+substeps × ~7 metric evaluations (1 base + 6 for the 3 finite-difference
+directions), each with multiple `sqrt` calls. That points at the two levers
+already identified in §8 as the real fix, now with evidence backing which
+matters more here:
+  1. **Adaptive step size** — most pixels are far from the hole and are
+     paying near-constant per-step cost for a ray that barely curves; only
+     photon-sphere-adjacent pixels need the small steps.
+  2. **Analytic metric derivatives** (docs/kerr_schild_derivatives.md) —
+     would cut ~6 of the 7 metric evaluations per RHS call.
+  Both were deliberately deferred out of Phase 1 for correctness/robustness
+  reasons (see the comments in `metric/geodesic.hpp` and `rk4.hpp`); this
+  measurement is the evidence for prioritizing them sooner rather than
+  strictly waiting for the §9 Phase 7 slot, since 12s/frame is too slow even
+  for comfortable interactive *testing*, let alone real-time use.
