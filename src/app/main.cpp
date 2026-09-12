@@ -8,6 +8,7 @@
 #include "metric/kerr_schild.hpp"
 #include "render/raytracer.cuh"
 #include "scene/camera.hpp"
+#include "scene/disk.hpp"
 
 #include <GLFW/glfw3.h> // key constants only; input polling goes through GLWindow::nativeHandle()
 
@@ -137,6 +138,8 @@ int main() {
     reallocateBuffers(kInitWidth, kInitHeight);
 
     bh::BlackHoleParams bhParams; // mass=1, spin=0: Schwarzschild, the Phase 1 validation case
+    bh::DiskParams diskParams;
+    bh::applyIscoDefault(diskParams, bhParams);
     CameraController controller;
     bh::Camera camera;
 
@@ -155,13 +158,17 @@ int main() {
     if (const char* v = std::getenv("BH_CAM_Z")) controller.position.z = std::atof(v);
     if (const char* v = std::getenv("BH_CAM_YAW")) controller.yaw = std::atof(v);
     if (const char* v = std::getenv("BH_CAM_PITCH")) controller.pitch = std::atof(v);
+    if (const char* v = std::getenv("BH_DISK_OUTER")) diskParams.outerRadius = std::atof(v);
+    if (const char* v = std::getenv("BH_DISK_TEMP")) diskParams.peakTemperatureK = std::atof(v);
+    if (const char* v = std::getenv("BH_DISK_BRIGHTNESS")) diskParams.brightnessScale = std::atof(v);
+    if (const char* v = std::getenv("BH_DISK_OFF")) diskParams.enabled = false;
 
     long frame = 0;
     long framesSinceFpsPrint = 0;
     auto lastFpsPrint = std::chrono::steady_clock::now();
     auto lastFrameTime = std::chrono::steady_clock::now();
 
-    bool bracketLeftDown = false, bracketRightDown = false;
+    bool bracketLeftDown = false, bracketRightDown = false, diskKeyDown = false;
 
     while (!window.shouldClose()) {
         window.pollEvents();
@@ -182,14 +189,23 @@ int main() {
         const bool rightNow = glfwGetKey(nativeWindow, GLFW_KEY_RIGHT_BRACKET) == GLFW_PRESS;
         if (leftNow && !bracketLeftDown) {
             bhParams.spin = std::max(0.0, bhParams.spin - 0.1 * bhParams.mass);
-            std::printf("[black_hole] spin a = %.2f M\n", bhParams.spin);
+            bh::applyIscoDefault(diskParams, bhParams);
+            std::printf("[black_hole] spin a = %.2f M (ISCO = %.2f M)\n", bhParams.spin, diskParams.innerRadius);
         }
         if (rightNow && !bracketRightDown) {
             bhParams.spin = std::min(0.999 * bhParams.mass, bhParams.spin + 0.1 * bhParams.mass);
-            std::printf("[black_hole] spin a = %.2f M\n", bhParams.spin);
+            bh::applyIscoDefault(diskParams, bhParams);
+            std::printf("[black_hole] spin a = %.2f M (ISCO = %.2f M)\n", bhParams.spin, diskParams.innerRadius);
         }
         bracketLeftDown = leftNow;
         bracketRightDown = rightNow;
+
+        const bool diskKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_K) == GLFW_PRESS;
+        if (diskKeyNow && !diskKeyDown) {
+            diskParams.enabled = !diskParams.enabled;
+            std::printf("[black_hole] disk %s\n", diskParams.enabled ? "on" : "off");
+        }
+        diskKeyDown = diskKeyNow;
 
         int fbWidth, fbHeight;
         window.getFramebufferSize(fbWidth, fbHeight);
@@ -210,7 +226,7 @@ int main() {
         renderCam.tanHalfFov = std::tan(camera.verticalFovRadians * 0.5);
         renderCam.aspect = static_cast<double>(bufWidth) / static_cast<double>(bufHeight);
 
-        bh::renderFrame(d_rgba, bufWidth, bufHeight, renderCam, bhParams, /*stream=*/0);
+        bh::renderFrame(d_rgba, bufWidth, bufHeight, renderCam, bhParams, diskParams, /*stream=*/0);
         const size_t bytes = static_cast<size_t>(bufWidth) * static_cast<size_t>(bufHeight) * 4;
         checkCuda(cudaMemcpy(h_rgba, d_rgba, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
 

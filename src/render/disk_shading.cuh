@@ -1,0 +1,84 @@
+#pragma once
+
+// Accretion disk shading: orbital 4-velocity, combined gravitational +
+// Doppler redshift factor, temperature profile, blackbody color. See
+// DESIGN.md sections 4 and 6, and scene/disk.hpp for the disk parameters.
+
+#include "metric/kerr_schild.hpp"
+#include "render/blackbody.cuh"
+#include "scene/disk.hpp"
+
+namespace bh {
+
+// Prograde equatorial circular-orbit angular velocity dphi/dt. Boyer-
+// Lindquist and Kerr-Schild agree exactly for circular orbits (the
+// coordinate transform between them only mixes in dr, which is zero for a
+// circular orbit) -- so this plain closed form is exact, not an
+// approximation.
+__device__ inline Real diskOrbitalOmega(Real r, const BlackHoleParams& bh) {
+    const Real sqrtM = sqrt(bh.mass);
+    return sqrtM / (pow(r, 1.5) + bh.spin * sqrtM);
+}
+
+// Redshift/Doppler factor g = -(p_mu u_disk^mu) for a photon with covariant
+// momentum (pt,px,py,pz) crossing the equatorial disk at (x,y,0), where the
+// disk material is on a prograde circular orbit. g_tt, g_tphi, g_phiphi come
+// from tensor-transforming our Cartesian covariant metric using
+// d/dphi = (-y, x, 0) at fixed r (equatorial circle x^2+y^2 = r^2+a^2);
+// see docs/kerr_schild_derivatives.md for the x,y <-> r,phi relations this
+// leans on.
+__device__ inline Real diskRedshiftFactor(Real x, Real y, Real r, const BlackHoleParams& bh,
+                                           Real pt, Real px, Real py, Real pz) {
+    const Metric4 g = covariantMetric(x, y, 0.0, bh);
+    const Real gPhiPhi = g.xx * y * y - 2.0 * g.xy * x * y + g.yy * x * x;
+    const Real gTPhi = -g.tx * y + g.ty * x;
+    const Real gTT = g.tt;
+
+    const Real omega = diskOrbitalOmega(r, bh);
+    const Real denom = -(gTT + 2.0 * omega * gTPhi + omega * omega * gPhiPhi);
+    if (denom <= 0.0) {
+        return 0.0; // no timelike circular orbit here -- shouldn't happen outside the ISCO
+    }
+    const Real uT = 1.0 / sqrt(denom);
+    const Real uPhi = omega * uT;
+    // u^x = -y*uPhi, u^y = x*uPhi, u^z = 0.
+    return -(pt * uT + px * (-y * uPhi) + py * (x * uPhi));
+}
+
+// Shakura-Sunyaev-ish flux shape: zero at the ISCO (nothing stable orbits
+// inside it, so no steady disk emission there), peaking just outside it,
+// falling off ~1/r^3 further out. Normalized to peak at 1.0 (at x =
+// rIsco/r = 36/49, found by solving d/dx[x^3(1-sqrt(x))] = 0 -- see
+// DESIGN.md section 4 / the derivation this comment is summarizing) so that
+// DiskParams::peakTemperatureK means what it says: the temperature actually
+// reached at the brightest point of the disk, not some unreachable
+// asymptote. Before this normalization the shape topped out around 0.057,
+// silently capping the real peak temperature at ~49% of the configured
+// value -- worth calling out since it's exactly the kind of "looks
+// plausible but is quietly wrong" bug this project cares about avoiding.
+__device__ inline Real diskFluxShape(Real r, Real rIsco) {
+    constexpr Real kPeakShapeValue = 0.056648; // x^3(1-sqrt(x)) at x=36/49
+    if (r <= rIsco) return 0.0;
+    const Real ratio = rIsco / r;
+    const Real term = 1.0 - sqrt(ratio);
+    const Real raw = ratio * ratio * ratio * (term > 0.0 ? term : 0.0);
+    return raw / kPeakShapeValue;
+}
+
+// Combines the above into an observed color: gravitational + Doppler shift
+// moves both the apparent temperature (hence blackbody color) and, via g^4,
+// the apparent brightness -- relativistic beaming, the classic
+// brighter-and-bluer-approaching / dimmer-and-redder-receding disk look.
+__device__ inline Vec3 shadeDisk(Real x, Real y, Real r, const BlackHoleParams& bh, const DiskParams& disk,
+                                  Real pt, Real px, Real py, Real pz) {
+    const Real gFactor = diskRedshiftFactor(x, y, r, bh, pt, px, py, pz);
+    const Real flux = diskFluxShape(r, disk.innerRadius);
+    const Real tEmit = disk.peakTemperatureK * pow(flux, 0.25);
+    const Real tObs = gFactor * tEmit;
+
+    const Real g2 = gFactor * gFactor;
+    const Real intensity = disk.brightnessScale * flux * g2 * g2; // g^4: relativistic beaming
+    return blackbodyColor(tObs) * intensity;
+}
+
+} // namespace bh

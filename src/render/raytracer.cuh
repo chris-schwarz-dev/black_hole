@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include "metric/kerr_schild.hpp"
+#include "scene/disk.hpp"
 
 #include <cuda_runtime.h>
 
@@ -21,7 +22,7 @@ struct RenderCameraParams {
 };
 
 void renderFrame(unsigned char* d_rgba, int width, int height,
-                  const RenderCameraParams& cam, const BlackHoleParams& bh,
+                  const RenderCameraParams& cam, const BlackHoleParams& bh, const DiskParams& disk,
                   cudaStream_t stream);
 
 } // namespace bh
