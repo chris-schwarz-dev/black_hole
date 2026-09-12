@@ -4,21 +4,12 @@
 // Doppler redshift factor, temperature profile, blackbody color. See
 // DESIGN.md sections 4 and 6, and scene/disk.hpp for the disk parameters.
 
+#include "metric/circular_orbit.hpp"
 #include "metric/kerr_schild.hpp"
 #include "render/blackbody.cuh"
 #include "scene/disk.hpp"
 
 namespace bh {
-
-// Prograde equatorial circular-orbit angular velocity dphi/dt. Boyer-
-// Lindquist and Kerr-Schild agree exactly for circular orbits (the
-// coordinate transform between them only mixes in dr, which is zero for a
-// circular orbit) -- so this plain closed form is exact, not an
-// approximation.
-__device__ inline Real diskOrbitalOmega(Real r, const BlackHoleParams& bh) {
-    const Real sqrtM = sqrt(bh.mass);
-    return sqrtM / (pow(r, 1.5) + bh.spin * sqrtM);
-}
 
 // Redshift/Doppler factor g = -(p_mu u_disk^mu) for a photon with covariant
 // momentum (pt,px,py,pz) crossing the equatorial disk at (x,y,0), where the
@@ -34,7 +25,7 @@ __device__ inline Real diskRedshiftFactor(Real x, Real y, Real r, const BlackHol
     const Real gTPhi = -g.tx * y + g.ty * x;
     const Real gTT = g.tt;
 
-    const Real omega = diskOrbitalOmega(r, bh);
+    const Real omega = circularOrbitOmega(r, bh);
     const Real denom = -(gTT + 2.0 * omega * gTPhi + omega * omega * gPhiPhi);
     if (denom <= 0.0) {
         return 0.0; // no timelike circular orbit here -- shouldn't happen outside the ISCO

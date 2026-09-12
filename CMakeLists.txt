@@ -24,10 +24,15 @@ add_executable(black_hole
 
 target_include_directories(black_hole PRIVATE src)
 
-# Extended lambda support: the render kernel passes a device lambda into the
-# generic rk4Step<> template.
+# --extended-lambda: the render kernel passes a device lambda into the
+# generic rk4Step<>/rkf45Step<> templates.
+# --expt-relaxed-constexpr: those same templates are __host__ __device__ (so
+# they're usable from either side), but host-only call sites (e.g. planet
+# orbit integration on the CPU, scene/planet.hpp) pass a host-only lambda --
+# without this flag nvcc warns about the *unused* device instantiation of
+# that combination, which never actually runs.
 target_compile_options(black_hole PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
+  $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda --expt-relaxed-constexpr>
 )
 
 target_link_libraries(black_hole PRIVATE

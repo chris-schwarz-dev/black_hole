@@ -420,6 +420,40 @@ in "revisit if profiling on the eventual RTX 3090 Ti says it's worth
 deriving analytic multi-hole derivatives" territory rather than something
 to chase further right now.
 
+## 14. Orbiting bodies that can fall in (implemented)
+
+`metric/circular_orbit.hpp` (shared with the disk shading -- the exact
+prograde circular-orbit angular velocity formula was already needed there)
++ `scene/planet.hpp`. Test particles: built from the exact same
+`GeodesicState`/RK4 machinery used for photons, just with a timelike
+initial condition instead of a null one -- precisely the architectural
+reuse DESIGN.md section 7 called out as the reason this wouldn't need its
+own system. Integrated on the host (a handful of bodies, cheap compared to
+the per-pixel GPU march), rendered by a closest-approach-to-segment check
+against each alive planet added into the same per-step loop that already
+checks the disk plane.
+
+A subtlety worth recording: a body on an exact circular orbit outside the
+ISCO is *stable* and will orbit forever -- there's no dissipation in pure
+geodesic motion, so "planets that might fall in" doesn't happen on its own
+if every body starts on a marginally-perfect circular orbit. Fixed by
+`perturbToDecayingOrbit()`: take a circular-orbit state, scale down its
+angular momentum, and re-solve the timelike mass-shell condition (`p.p =
+-1`) for `p_t` -- the result is still an exact geodesic, just one with too
+little angular momentum to avoid plunging past the ISCO on its first
+approach. The default scene gives one of its three planets this treatment;
+the other two stay on decorative stable circular orbits.
+
+**A real bug found while validating this**: an initial `dt < 0.5` guard
+(meant to reject a huge dt after a stall) was silently skipping the
+orbit/planet physics update on *every* frame on this dev machine, because
+render time itself is well above 0.5s/frame at sub-1fps here -- so nothing
+ever moved. Fixed by clamping dt to a sane maximum instead of rejecting the
+update outright; confirmed fixed by watching a planet actually traverse its
+orbit and the deliberately-plunging one disappear (captured) over ~16
+frames. Worth remembering: any dt-based safety threshold in this codebase
+needs to stay wider than "how slow is this dev GPU," not narrower.
+
 **A benchmarking mistake worth remembering**: partway through this work a
 suspected ~30x single-hole regression was chased for a while (compile-time
 kernel dispatch via `if constexpr`, scalar-unpacking hole data to avoid

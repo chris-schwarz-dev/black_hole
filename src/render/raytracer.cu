@@ -23,7 +23,7 @@ constexpr Real kRelTolerance = 1e-8; // error tolerance, scaled by distance from
 // was a real performance trap, not a hypothetical one.
 template <bool SingleHole>
 __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
-                                RenderCameraParams cam, Scene scene) {
+                                RenderCameraParams cam, Scene scene, PlanetSystem planets) {
     const int px = blockIdx.x * blockDim.x + threadIdx.x;
     const int py = blockIdx.y * blockDim.y + threadIdx.y;
     if (px >= width || py >= height) {
@@ -98,7 +98,9 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
     bool captured = false;
     bool escaped = false;
     bool hitDisk = false;
+    bool hitPlanet = false;
     Vec3 diskColor(0.0, 0.0, 0.0);
+    Vec3 planetColor(0.0, 0.0, 0.0);
 
     for (int i = 0; i < kMaxSteps; ++i) {
         Real minR;
@@ -128,6 +130,38 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
                 return multiHoleGeodesicRHS(st, scene);
             }
         });
+
+        // Planet hit: closest approach of this step's segment [prev,s] to
+        // each alive planet's current center. Checked before the disk so a
+        // planet passing in front of the disk (from the camera's point of
+        // view along this bent ray) occludes it, which is the physically
+        // sensible default for a solid opaque body.
+        {
+            const Real segX = s.x - prev.x, segY = s.y - prev.y, segZ = s.z - prev.z;
+            const Real segLen2 = segX * segX + segY * segY + segZ * segZ;
+            for (int pi = 0; pi < planets.count; ++pi) {
+                const Planet& pl = planets.planets[pi];
+                if (!pl.alive) continue;
+                Real t = 0.0;
+                if (segLen2 > 1e-12) {
+                    const Real toPX = pl.state.x - prev.x, toPY = pl.state.y - prev.y, toPZ = pl.state.z - prev.z;
+                    t = (toPX * segX + toPY * segY + toPZ * segZ) / segLen2;
+                    t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+                }
+                const Real cx = prev.x + t * segX, cy = prev.y + t * segY, cz = prev.z + t * segZ;
+                const Real dx = cx - pl.state.x, dy = cy - pl.state.y, dz = cz - pl.state.z;
+                if (dx * dx + dy * dy + dz * dz <= pl.radius * pl.radius) {
+                    const Vec3 normal = Vec3(dx, dy, dz).normalized();
+                    const Vec3 rayDir = Vec3(segX, segY, segZ).normalized();
+                    Real diffuse = -normal.dot(rayDir);
+                    diffuse = diffuse < 0.15 ? 0.15 : diffuse; // small ambient floor
+                    planetColor = pl.color * diffuse;
+                    hitPlanet = true;
+                    break;
+                }
+            }
+            if (hitPlanet) break;
+        }
 
         // Disk-plane crossing: every hole's disk lives in the shared z=0
         // plane (see scene/scene.hpp), so one crossing check covers all of
@@ -180,12 +214,14 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
     // Exhausting the step budget only happens to rays lingering near a
     // photon sphere; overwhelmingly those fall in eventually, so treat this
     // the same as capture rather than leaving a stray escaped-looking pixel.
-    if (!captured && !escaped && !hitDisk) {
+    if (!captured && !escaped && !hitDisk && !hitPlanet) {
         captured = true;
     }
 
     Vec3 color(0.0, 0.0, 0.0);
-    if (hitDisk) {
+    if (hitPlanet) {
+        color = planetColor;
+    } else if (hitDisk) {
         color = diskColor;
     } else if (!captured) {
         // Far from every hole (escape radius = 60M, f ~ 2M/r ~ 3%)
@@ -210,14 +246,14 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
 } // namespace
 
 void renderFrame(unsigned char* d_rgba, int width, int height,
-                  const RenderCameraParams& cam, const Scene& scene,
+                  const RenderCameraParams& cam, const Scene& scene, const PlanetSystem& planets,
                   cudaStream_t stream) {
     const dim3 block(16, 16);
     const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
     if (scene.count <= 1) {
-        raytraceKernel<true><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene);
+        raytraceKernel<true><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene, planets);
     } else {
-        raytraceKernel<false><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene);
+        raytraceKernel<false><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene, planets);
     }
 }
 

@@ -8,6 +8,7 @@
 #include "metric/kerr_schild.hpp"
 #include "render/raytracer.cuh"
 #include "scene/camera.hpp"
+#include "scene/planet.hpp"
 #include "scene/scene.hpp"
 #include "scene/scene_setup.hpp"
 
@@ -147,6 +148,13 @@ int main() {
     bh::buildScene(scene, numHoles);
     bool orbitsEnabled = scene.count > 1; // multi-hole scenes orbit by default; single hole has nothing to orbit
 
+    bh::PlanetSystem planets;
+    bool planetsEnabled = true;
+    if (const char* v = std::getenv("BH_PLANETS")) planetsEnabled = std::atoi(v) != 0;
+    if (planetsEnabled) bh::setupDefaultPlanets(planets, scene);
+    bh::Real planetTimeScale = 4.0; // real seconds -> geometric time units, purely for a lively default orbital speed
+    if (const char* v = std::getenv("BH_PLANET_TIME_SCALE")) planetTimeScale = std::atof(v);
+
     CameraController controller;
     bh::Camera camera;
     // A wider view by default when there's more than one hole to fit in frame.
@@ -232,8 +240,20 @@ int main() {
         }
         orbitKeyDown = orbitKeyNow;
 
-        if (orbitsEnabled && dt > 0.0 && dt < 0.5) { // guard against a huge dt after a stall/breakpoint
-            bh::updateOrbits(scene, dt);
+        // Clamp rather than skip: on slow hardware (this dev machine
+        // included -- see DESIGN.md section 12/13) a single frame can
+        // easily take longer than naive "stall" thresholds like 0.5s, and
+        // skipping the physics update entirely on every frame silently
+        // froze all orbital motion. Clamping still guards against a truly
+        // pathological dt (e.g. the window was minimized for a while)
+        // without breaking normal operation on hardware slower than the
+        // eventual real-time target.
+        const double clampedDt = dt > 0.0 ? std::min(dt, 2.0) : 0.0;
+        if (orbitsEnabled && clampedDt > 0.0) {
+            bh::updateOrbits(scene, clampedDt);
+        }
+        if (planetsEnabled && clampedDt > 0.0) {
+            bh::updatePlanets(planets, scene, clampedDt * planetTimeScale);
         }
 
         int fbWidth, fbHeight;
@@ -255,7 +275,7 @@ int main() {
         renderCam.tanHalfFov = std::tan(camera.verticalFovRadians * 0.5);
         renderCam.aspect = static_cast<double>(bufWidth) / static_cast<double>(bufHeight);
 
-        bh::renderFrame(d_rgba, bufWidth, bufHeight, renderCam, scene, /*stream=*/0);
+        bh::renderFrame(d_rgba, bufWidth, bufHeight, renderCam, scene, planets, /*stream=*/0);
         const size_t bytes = static_cast<size_t>(bufWidth) * static_cast<size_t>(bufHeight) * 4;
         checkCuda(cudaMemcpy(h_rgba, d_rgba, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
 
