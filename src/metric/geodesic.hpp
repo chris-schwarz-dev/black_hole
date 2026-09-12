@@ -1,6 +1,8 @@
 #pragma once
 
 #include "metric/kerr_schild.hpp"
+#include "metric/multi_black_hole.hpp"
+#include "scene/scene.hpp"
 
 namespace bh {
 
@@ -82,6 +84,85 @@ BH_HOST_DEVICE inline GeodesicState geodesicRHS(const GeodesicState& s, const Bl
     d.py = -0.5 * detail::contractSymmetric(dg.dy, s.pt, s.px, s.py, s.pz);
     d.pz = -0.5 * detail::contractSymmetric(dg.dz, s.pt, s.px, s.py, s.pz);
     return d;
+}
+
+// Split into two separate functions -- not just an if/else inside one --
+// on purpose: the render kernel picks between them with `if constexpr` on a
+// compile-time template parameter (see render/raytracer.cu), so nvcc
+// compiles two separate kernel bodies instead of one containing both a
+// lean path and the heavier multi-hole path (matrix inversion + finite
+// differences) behind a runtime branch. This is a standard defensive GPU
+// perf practice -- a runtime branch that's uniform across a launch still
+// costs whatever registers the *union* of both sides needs, which can tank
+// occupancy even when only one side's instructions execute. (A suspected
+// regression from exactly this was chased down early on and turned out to
+// be a flawed single-frame benchmark that included one-time CUDA startup
+// cost, not a real per-frame slowdown -- see DESIGN.md section 12 for the
+// corrected numbers. The split was kept anyway since it's good practice
+// regardless and costs nothing.)
+//
+// p_t is treated as exactly conserved in both. Strictly, that's only exact
+// for a genuinely stationary metric -- if the holes are orbiting each
+// other, the true spacetime is time-dependent and photon energy isn't
+// conserved along a path that takes long enough for the holes to move
+// noticeably. This renderer integrates each frame's rays against the
+// scene's black-hole positions frozen at that frame's time (holes move
+// between frames, not during a single frame's ray march), an excellent
+// approximation as long as light-crossing time across the scene is short
+// compared to the orbital period -- true at these scales, but worth
+// stating rather than leaving implicit.
+// Takes the hole's data as plain scalars rather than a struct reference
+// into the (larger, by-value-kernel-parameter) Scene/BlackHoleInstance.
+// Belt-and-suspenders alongside the function split above -- see that
+// comment; this alone was not the fix for the suspected regression
+// (there wasn't one), but avoiding struct/reference indirection in a
+// per-RHS-call hot path is a reasonable default regardless.
+BH_HOST_DEVICE inline GeodesicState singleHoleGeodesicRHS(const GeodesicState& s, Real hx, Real hy, Real hz,
+                                                           Real mass, Real spin) {
+    const Real rx = s.x - hx, ry = s.y - hy, rz = s.z - hz;
+    BlackHoleParams params;
+    params.mass = mass;
+    params.spin = spin;
+    const Metric4 g = contravariantMetric(rx, ry, rz, params);
+    const MetricDerivatives dg = contravariantMetricDerivatives(rx, ry, rz, params);
+
+    GeodesicState d{};
+    d.t = g.tt * s.pt + g.tx * s.px + g.ty * s.py + g.tz * s.pz;
+    d.x = g.tx * s.pt + g.xx * s.px + g.xy * s.py + g.xz * s.pz;
+    d.y = g.ty * s.pt + g.xy * s.px + g.yy * s.py + g.yz * s.pz;
+    d.z = g.tz * s.pt + g.xz * s.px + g.yz * s.py + g.zz * s.pz;
+    d.pt = 0.0;
+    d.px = -0.5 * detail::contractSymmetric(dg.dx, s.pt, s.px, s.py, s.pz);
+    d.py = -0.5 * detail::contractSymmetric(dg.dy, s.pt, s.px, s.py, s.pz);
+    d.pz = -0.5 * detail::contractSymmetric(dg.dz, s.pt, s.px, s.py, s.pz);
+    return d;
+}
+
+BH_HOST_DEVICE inline GeodesicState multiHoleGeodesicRHS(const GeodesicState& s, const Scene& scene) {
+    const Metric4 g = sceneContravariantMetric(s.x, s.y, s.z, scene);
+    const MetricDerivatives dg = sceneContravariantMetricDerivativesFD(s.x, s.y, s.z, scene);
+
+    GeodesicState d{};
+    d.t = g.tt * s.pt + g.tx * s.px + g.ty * s.py + g.tz * s.pz;
+    d.x = g.tx * s.pt + g.xx * s.px + g.xy * s.py + g.xz * s.pz;
+    d.y = g.ty * s.pt + g.xy * s.px + g.yy * s.py + g.yz * s.pz;
+    d.z = g.tz * s.pt + g.xz * s.px + g.yz * s.py + g.zz * s.pz;
+    d.pt = 0.0;
+    d.px = -0.5 * detail::contractSymmetric(dg.dx, s.pt, s.px, s.py, s.pz);
+    d.py = -0.5 * detail::contractSymmetric(dg.dy, s.pt, s.px, s.py, s.pz);
+    d.pz = -0.5 * detail::contractSymmetric(dg.dz, s.pt, s.px, s.py, s.pz);
+    return d;
+}
+
+// Convenience dispatcher for non-hot-path callers (host-side code, tests) --
+// never call this from inside the render kernel's per-step loop; use
+// `if constexpr` + the two functions above there instead.
+BH_HOST_DEVICE inline GeodesicState sceneGeodesicRHS(const GeodesicState& s, const Scene& scene) {
+    if (scene.count <= 1) {
+        const BlackHoleInstance& h = scene.holes[0];
+        return singleHoleGeodesicRHS(s, h.x, h.y, h.z, h.params.mass, h.params.spin);
+    }
+    return multiHoleGeodesicRHS(s, scene);
 }
 
 } // namespace bh

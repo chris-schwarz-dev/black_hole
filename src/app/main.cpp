@@ -1,14 +1,15 @@
-// Phase 1: real geodesic ray tracing. A GLFW window shows a Kerr black hole
-// rendered by integrating null geodesics in Kerr-Schild coordinates on the
-// GPU. Camera is a free-fly FPS-style controller; spin can be adjusted live
-// with [ and ] to compare the Schwarzschild (a=0) and Kerr cases without a
-// rebuild. See DESIGN.md sections 2, 9.
+// Real-time Kerr/multi-black-hole geodesic ray tracer. A GLFW window shows
+// 1-3 black holes (superposition approximation for N>1, see DESIGN.md
+// section 3) rendered by integrating null geodesics in Kerr-Schild
+// coordinates on the GPU. Camera is a free-fly FPS-style controller; spin
+// of hole 0 and the number of holes can be adjusted live. See DESIGN.md.
 
 #include "display/window.hpp"
 #include "metric/kerr_schild.hpp"
 #include "render/raytracer.cuh"
 #include "scene/camera.hpp"
-#include "scene/disk.hpp"
+#include "scene/scene.hpp"
+#include "scene/scene_setup.hpp"
 
 #include <GLFW/glfw3.h> // key constants only; input polling goes through GLWindow::nativeHandle()
 
@@ -106,7 +107,10 @@ struct CameraController {
 int main() {
     // Cross-check the analytic metric derivatives (metric/kerr_schild.hpp)
     // against finite differences before trusting them for a single frame --
-    // see docs/kerr_schild_derivatives.md and DESIGN.md section 12.
+    // see docs/kerr_schild_derivatives.md and DESIGN.md section 12. This
+    // only exercises the single-hole path; the multi-hole path
+    // (metric/multi_black_hole.hpp) is finite-difference-based already, so
+    // there's nothing analytic there to cross-check.
     const double derivCheck = bh::checkAnalyticMetricDerivatives();
     std::printf("[black_hole] analytic metric derivative check: max relative error %.3e\n", derivCheck);
     if (derivCheck > 1e-6) {
@@ -119,7 +123,7 @@ int main() {
     constexpr int kInitWidth = 1280;
     constexpr int kInitHeight = 720;
 
-    bh::GLWindow window(kInitWidth, kInitHeight, "black_hole - phase 1 (Kerr geodesic ray tracing)");
+    bh::GLWindow window(kInitWidth, kInitHeight, "black_hole - Kerr / multi-black-hole geodesic ray tracer");
     glfwSetInputMode(window.nativeHandle(), GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 
     unsigned char* d_rgba = nullptr;
@@ -137,11 +141,19 @@ int main() {
     };
     reallocateBuffers(kInitWidth, kInitHeight);
 
-    bh::BlackHoleParams bhParams; // mass=1, spin=0: Schwarzschild, the Phase 1 validation case
-    bh::DiskParams diskParams;
-    bh::applyIscoDefault(diskParams, bhParams);
+    const char* numHolesEnv = std::getenv("BH_NUM_HOLES");
+    const int numHoles = numHolesEnv ? std::atoi(numHolesEnv) : 1;
+    bh::Scene scene;
+    bh::buildScene(scene, numHoles);
+    bool orbitsEnabled = scene.count > 1; // multi-hole scenes orbit by default; single hole has nothing to orbit
+
     CameraController controller;
     bh::Camera camera;
+    // A wider view by default when there's more than one hole to fit in frame.
+    if (scene.count > 1) {
+        controller.position = bh::Vec3(0, 14, 30);
+        controller.pitch = -0.35;
+    }
 
     const char* autoExitEnv = std::getenv("BH_AUTOEXIT_FRAMES");
     const long autoExitFrames = autoExitEnv ? std::atol(autoExitEnv) : -1;
@@ -149,7 +161,7 @@ int main() {
     const char* dumpFrameEnv = std::getenv("BH_DUMP_PPM_FRAME");
     const long dumpAtFrame = dumpFrameEnv ? std::atol(dumpFrameEnv) : 30;
     const char* spinEnv = std::getenv("BH_SPIN");
-    if (spinEnv) bhParams.spin = std::atof(spinEnv);
+    if (spinEnv) scene.holes[0].params.spin = std::atof(spinEnv);
     // Initial camera pose overrides, mainly for scripted/headless testing
     // (e.g. a side-on view to check the Kerr shadow's asymmetry, which a
     // pole-on view can't show by symmetry).
@@ -158,17 +170,20 @@ int main() {
     if (const char* v = std::getenv("BH_CAM_Z")) controller.position.z = std::atof(v);
     if (const char* v = std::getenv("BH_CAM_YAW")) controller.yaw = std::atof(v);
     if (const char* v = std::getenv("BH_CAM_PITCH")) controller.pitch = std::atof(v);
-    if (const char* v = std::getenv("BH_DISK_OUTER")) diskParams.outerRadius = std::atof(v);
-    if (const char* v = std::getenv("BH_DISK_TEMP")) diskParams.peakTemperatureK = std::atof(v);
-    if (const char* v = std::getenv("BH_DISK_BRIGHTNESS")) diskParams.brightnessScale = std::atof(v);
-    if (const char* v = std::getenv("BH_DISK_OFF")) diskParams.enabled = false;
+    if (const char* v = std::getenv("BH_DISK_OUTER")) scene.holes[0].disk.outerRadius = std::atof(v);
+    if (const char* v = std::getenv("BH_DISK_TEMP")) scene.holes[0].disk.peakTemperatureK = std::atof(v);
+    if (const char* v = std::getenv("BH_DISK_BRIGHTNESS")) scene.holes[0].disk.brightnessScale = std::atof(v);
+    if (std::getenv("BH_DISK_OFF")) {
+        for (int i = 0; i < scene.count; ++i) scene.holes[i].diskEnabled = false;
+    }
+    if (const char* v = std::getenv("BH_ORBITS")) orbitsEnabled = std::atoi(v) != 0;
 
     long frame = 0;
     long framesSinceFpsPrint = 0;
     auto lastFpsPrint = std::chrono::steady_clock::now();
     auto lastFrameTime = std::chrono::steady_clock::now();
 
-    bool bracketLeftDown = false, bracketRightDown = false, diskKeyDown = false;
+    bool bracketLeftDown = false, bracketRightDown = false, diskKeyDown = false, orbitKeyDown = false;
 
     while (!window.shouldClose()) {
         window.pollEvents();
@@ -184,28 +199,42 @@ int main() {
         controller.update(nativeWindow, dt);
         controller.applyTo(camera);
 
-        // Live spin adjustment (edge-triggered so holding the key doesn't spam the console).
+        // Live spin adjustment on hole 0 (edge-triggered so holding the key doesn't spam the console).
         const bool leftNow = glfwGetKey(nativeWindow, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS;
         const bool rightNow = glfwGetKey(nativeWindow, GLFW_KEY_RIGHT_BRACKET) == GLFW_PRESS;
         if (leftNow && !bracketLeftDown) {
-            bhParams.spin = std::max(0.0, bhParams.spin - 0.1 * bhParams.mass);
-            bh::applyIscoDefault(diskParams, bhParams);
-            std::printf("[black_hole] spin a = %.2f M (ISCO = %.2f M)\n", bhParams.spin, diskParams.innerRadius);
+            auto& p = scene.holes[0].params;
+            p.spin = std::max(0.0, p.spin - 0.1 * p.mass);
+            bh::applyIscoDefault(scene.holes[0].disk, p);
+            std::printf("[black_hole] hole 0 spin a = %.2f M (ISCO = %.2f M)\n", p.spin, scene.holes[0].disk.innerRadius);
         }
         if (rightNow && !bracketRightDown) {
-            bhParams.spin = std::min(0.999 * bhParams.mass, bhParams.spin + 0.1 * bhParams.mass);
-            bh::applyIscoDefault(diskParams, bhParams);
-            std::printf("[black_hole] spin a = %.2f M (ISCO = %.2f M)\n", bhParams.spin, diskParams.innerRadius);
+            auto& p = scene.holes[0].params;
+            p.spin = std::min(0.999 * p.mass, p.spin + 0.1 * p.mass);
+            bh::applyIscoDefault(scene.holes[0].disk, p);
+            std::printf("[black_hole] hole 0 spin a = %.2f M (ISCO = %.2f M)\n", p.spin, scene.holes[0].disk.innerRadius);
         }
         bracketLeftDown = leftNow;
         bracketRightDown = rightNow;
 
         const bool diskKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_K) == GLFW_PRESS;
         if (diskKeyNow && !diskKeyDown) {
-            diskParams.enabled = !diskParams.enabled;
-            std::printf("[black_hole] disk %s\n", diskParams.enabled ? "on" : "off");
+            const bool nowOn = !scene.holes[0].diskEnabled;
+            for (int i = 0; i < scene.count; ++i) scene.holes[i].diskEnabled = nowOn;
+            std::printf("[black_hole] disk(s) %s\n", nowOn ? "on" : "off");
         }
         diskKeyDown = diskKeyNow;
+
+        const bool orbitKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_O) == GLFW_PRESS;
+        if (orbitKeyNow && !orbitKeyDown && scene.count > 1) {
+            orbitsEnabled = !orbitsEnabled;
+            std::printf("[black_hole] orbital motion %s\n", orbitsEnabled ? "on" : "off");
+        }
+        orbitKeyDown = orbitKeyNow;
+
+        if (orbitsEnabled && dt > 0.0 && dt < 0.5) { // guard against a huge dt after a stall/breakpoint
+            bh::updateOrbits(scene, dt);
+        }
 
         int fbWidth, fbHeight;
         window.getFramebufferSize(fbWidth, fbHeight);
@@ -216,7 +245,7 @@ int main() {
             reallocateBuffers(fbWidth, fbHeight);
         }
 
-        const bh::CameraTetrad tetrad = bh::computeStaticTetrad(camera, bhParams);
+        const bh::CameraTetrad tetrad = bh::computeStaticTetrad(camera, scene);
         bh::RenderCameraParams renderCam{};
         renderCam.camX = camera.position.x; renderCam.camY = camera.position.y; renderCam.camZ = camera.position.z;
         renderCam.e0t = tetrad.e0t; renderCam.e0x = tetrad.e0x; renderCam.e0y = tetrad.e0y; renderCam.e0z = tetrad.e0z;
@@ -226,7 +255,7 @@ int main() {
         renderCam.tanHalfFov = std::tan(camera.verticalFovRadians * 0.5);
         renderCam.aspect = static_cast<double>(bufWidth) / static_cast<double>(bufHeight);
 
-        bh::renderFrame(d_rgba, bufWidth, bufHeight, renderCam, bhParams, diskParams, /*stream=*/0);
+        bh::renderFrame(d_rgba, bufWidth, bufHeight, renderCam, scene, /*stream=*/0);
         const size_t bytes = static_cast<size_t>(bufWidth) * static_cast<size_t>(bufHeight) * 4;
         checkCuda(cudaMemcpy(h_rgba, d_rgba, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
 
@@ -241,8 +270,9 @@ int main() {
         const auto fpsNow = std::chrono::steady_clock::now();
         const std::chrono::duration<double> elapsed = fpsNow - lastFpsPrint;
         if (elapsed.count() >= 1.0) {
-            std::printf("[black_hole] %.2f fps (%dx%d, spin=%.2f)\n",
-                        framesSinceFpsPrint / elapsed.count(), bufWidth, bufHeight, bhParams.spin);
+            std::printf("[black_hole] %.2f fps (%dx%d, holes=%d, spin0=%.2f)\n",
+                        framesSinceFpsPrint / elapsed.count(), bufWidth, bufHeight,
+                        scene.count, scene.holes[0].params.spin);
             framesSinceFpsPrint = 0;
             lastFpsPrint = fpsNow;
         }

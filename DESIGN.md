@@ -370,6 +370,67 @@ lensed grid + starfield background. No disk yet.
   the spin axis vertical in frame; try it live with `[`/`]` + mouse-look
   rather than the `BH_CAM_*` env vars used for this batch test).
 
+## 13. Accretion disk, and multiple black holes (implemented)
+
+**Disk**: `scene/disk.hpp` + `render/disk_shading.cuh`. Spin-dependent ISCO
+(Bardeen-Press-Teukolsky) sets the inner edge; a Shakura-Sunyaev-ish
+`x^3(1-sqrt(x))` flux profile (normalized to actually peak at 1.0 -- see the
+comment in `diskFluxShape`, an easy normalization bug to get wrong and worth
+flagging as exactly the kind of "looks plausible but is quietly wrong"
+mistake this project cares about) drives a blackbody temperature, shifted by
+an exact combined gravitational+Doppler factor `g = -(p . u_disk)` for a
+disk fluid on a prograde circular orbit. `g^4` gives relativistic beaming.
+Output is gamma-corrected (1/2.2) before writing 8-bit pixels -- linear
+light values were being written raw before, which looked muddy/desaturated
+even with correct underlying physics. Visually validated at `a=0` and
+`a=0.7`: the disk wraps above and below the shadow (strong-lensing
+higher-order image), ISCO visibly shrinks with spin, no instability.
+Brightness/color tuning is still rough and left for the planned
+quality-of-life pass.
+
+**Multiple black holes**: `scene/scene.hpp` (up to 3 holes, fixed-size, all
+sharing world-Z as spin axis and the z=0 plane -- documented simplifications,
+not oversights), `metric/multi_black_hole.hpp` (superposition of covariant
+perturbations, since a sum of non-parallel Kerr-Schild null vectors isn't
+invertible in closed form like the single-hole case is -- explicit 4x4
+Gauss-Jordan inversion instead, with finite-difference derivatives of the
+whole "sum + invert" pipeline), `scene/scene_setup.hpp` (default 2- and
+3-hole configurations with circular-orbit initial velocities, plus a plain
+Newtonian N-body position update for their mutual motion -- deliberately
+not relativistic, per the original superposition-approximation decision:
+the holes' own bulk motion doesn't need to be relativistic, only the field
+light and matter move through does).
+
+Visually validated for 2 and 3 holes: distinct shadows, each with its own
+disk, and the shared background grid visibly shows combined lensing
+distortion from more than one hole's gravity in the region between them --
+the "why 2-3 holes is more interesting than 1" payoff mentioned back in §3.
+
+**Performance, measured**: the single-hole fast analytic path is unaffected
+(~0.4 fps at 1280x720 on the dev 3050 Ti, matching Phase 1). The general
+multi-hole path is substantially slower -- ~0.02-0.03 fps for 2 or 3 holes
+on the same hardware, roughly 15-20x -- which tracks: each RHS evaluation
+now does ~7 explicit 4x4 matrix inversions (1 for the metric itself, 6 for
+the finite-difference derivatives) instead of 1 analytic evaluation, times
+however many holes are being summed. This was always the expected shape of
+the trade-off (§3's "superposition approximation, not full numerical
+relativity" decision, and the multi-hole path's own header comment,
+predicted exactly this before it was measured) -- not a bug, and squarely
+in "revisit if profiling on the eventual RTX 3090 Ti says it's worth
+deriving analytic multi-hole derivatives" territory rather than something
+to chase further right now.
+
+**A benchmarking mistake worth remembering**: partway through this work a
+suspected ~30x single-hole regression was chased for a while (compile-time
+kernel dispatch via `if constexpr`, scalar-unpacking hole data to avoid
+struct-reference indirection -- both kept as good GPU practice regardless)
+before realizing the actual cause was measuring fps from a single-frame run
+(`BH_AUTOEXIT_FRAMES=1`), which bundles one-time CUDA/driver startup cost
+(tens of seconds on this machine) into that one frame's reported time.
+Steady-state fps (several frames, looking at a later reading) was the right
+number all along. Worth remembering before trusting any single-frame timing
+here again.
+
 **Performance — measured, and it's the real headline finding:** ~0.08-0.09
 fps (≈12.5s/frame) at 1280×720 with `Real = double`. This is 2-3 orders of
 magnitude off the 30-60fps real-time target from §8, on this dev machine

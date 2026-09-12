@@ -7,6 +7,8 @@
 
 #include "math/vec3.hpp"
 #include "metric/kerr_schild.hpp"
+#include "metric/multi_black_hole.hpp"
+#include "scene/scene.hpp"
 
 #include <cmath>
 
@@ -57,13 +59,15 @@ inline Real innerProduct(const Metric4& g, Real at, Real ax, Real ay, Real az,
 } // namespace detail
 
 // A static observer (zero coordinate angular velocity) only exists outside
-// the ergosphere; every camera position used through Phase 1/2 is far
-// enough out that this holds. A flythrough that dips inside the ergosphere
-// is future work (it would need a "locally non-rotating frame" tetrad
-// instead).
-inline CameraTetrad computeStaticTetrad(const Camera& cam, const BlackHoleParams& bh) {
+// every hole's ergosphere; every camera position used so far is far enough
+// out that this holds. A flythrough that dips inside an ergosphere is
+// future work (it would need a "locally non-rotating frame" tetrad
+// instead). Uses the general scene metric (metric/multi_black_hole.hpp)
+// regardless of hole count -- this runs once per frame on the host, so the
+// single-hole fast path's extra complexity isn't worth it here.
+inline CameraTetrad computeStaticTetrad(const Camera& cam, const Scene& scene) {
     const Real x = cam.position.x, y = cam.position.y, z = cam.position.z;
-    const Metric4 g = covariantMetric(x, y, z, bh);
+    const Metric4 g = sceneCovariantMetric(x, y, z, scene);
 
     // e0: static observer, u^mu = (1/sqrt(-g_tt), 0, 0, 0).
     const Real u_t = 1.0 / std::sqrt(-g.tt);

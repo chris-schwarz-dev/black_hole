@@ -15,10 +15,15 @@ constexpr int kMaxSteps = 1000;    // accepted steps; adaptive stepping needs fa
 constexpr Real kStepScale = 0.05;  // initial step guess = kStepScale * r
 constexpr Real kMinStep = 1e-5;
 constexpr Real kMaxStep = 3.0;
-constexpr Real kRelTolerance = 1e-8; // error tolerance, scaled by distance from the hole
+constexpr Real kRelTolerance = 1e-8; // error tolerance, scaled by distance from the nearest hole
 
+// Templated on whether this is the single-hole scene so nvcc compiles two
+// separate kernel bodies -- see the comment on singleHoleGeodesicRHS /
+// multiHoleGeodesicRHS in metric/geodesic.hpp for why a runtime branch here
+// was a real performance trap, not a hypothetical one.
+template <bool SingleHole>
 __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
-                                RenderCameraParams cam, BlackHoleParams bhParams, DiskParams diskParams) {
+                                RenderCameraParams cam, Scene scene) {
     const int px = blockIdx.x * blockDim.x + threadIdx.x;
     const int py = blockIdx.y * blockDim.y + threadIdx.y;
     if (px >= width || py >= height) {
@@ -47,9 +52,46 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
     s.py = cam.e0y + nx * cam.e1y + ny * cam.e2y + nz * cam.e3y;
     s.pz = cam.e0z + nx * cam.e1z + ny * cam.e2z + nz * cam.e3z;
 
-    const Real rHorizon = outerHorizonRadius(bhParams);
+    // Everything below is written as `if constexpr (SingleHole) { scalar
+    // code touching only scene.holes[0] } else { loop over scene.count }`,
+    // matching the SingleHole template split in metric/geodesic.hpp -- see
+    // that file's comment on singleHoleGeodesicRHS for the reasoning
+    // (defensive GPU practice, not a fix for a measured regression: the
+    // regression this was originally chasing turned out to be a flawed
+    // benchmark, see DESIGN.md section 12).
+    // Unpacked once into plain locals -- see the comment on
+    // singleHoleGeodesicRHS in metric/geodesic.hpp for why that matters.
+    Real h0x = 0.0, h0y = 0.0, h0z = 0.0, h0mass = 1.0, h0spin = 0.0;
+    if constexpr (SingleHole) {
+        const BlackHoleInstance& h0 = scene.holes[0];
+        h0x = h0.x; h0y = h0.y; h0z = h0.z;
+        h0mass = h0.params.mass; h0spin = h0.params.spin;
+    }
 
-    Real h = kStepScale * kerrSchildRadius(s.x, s.y, s.z, bhParams.spin);
+    Real rHorizon0 = 0.0;
+    Real rHorizonMulti[kMaxBlackHoles];
+    if constexpr (SingleHole) {
+        BlackHoleParams p0; p0.mass = h0mass; p0.spin = h0spin;
+        rHorizon0 = outerHorizonRadius(p0);
+    } else {
+        for (int i = 0; i < scene.count; ++i) {
+            rHorizonMulti[i] = outerHorizonRadius(scene.holes[i].params);
+        }
+    }
+
+    // Initial step guess from the nearest hole's distance.
+    Real nearestR;
+    if constexpr (SingleHole) {
+        nearestR = kerrSchildRadius(s.x - h0x, s.y - h0y, s.z - h0z, h0spin);
+    } else {
+        nearestR = 1e300;
+        for (int i = 0; i < scene.count; ++i) {
+            const BlackHoleInstance& hi = scene.holes[i];
+            const Real r = kerrSchildRadius(s.x - hi.x, s.y - hi.y, s.z - hi.z, hi.params.spin);
+            nearestR = r < nearestR ? r : nearestR;
+        }
+    }
+    Real h = kStepScale * nearestR;
     if (h < kMinStep) h = kMinStep;
     if (h > kMaxStep) h = kMaxStep;
 
@@ -59,39 +101,83 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
     Vec3 diskColor(0.0, 0.0, 0.0);
 
     for (int i = 0; i < kMaxSteps; ++i) {
-        const Real r = kerrSchildRadius(s.x, s.y, s.z, bhParams.spin);
-        if (r <= rHorizon * 1.001) { captured = true; break; }
-        if (r >= kEscapeRadius) { escaped = true; break; }
+        Real minR;
+        bool anyCaptured;
+        if constexpr (SingleHole) {
+            minR = kerrSchildRadius(s.x - h0x, s.y - h0y, s.z - h0z, h0spin);
+            anyCaptured = minR <= rHorizon0 * 1.001;
+        } else {
+            minR = 1e300;
+            anyCaptured = false;
+            for (int h_i = 0; h_i < scene.count; ++h_i) {
+                const BlackHoleInstance& hole = scene.holes[h_i];
+                const Real r = kerrSchildRadius(s.x - hole.x, s.y - hole.y, s.z - hole.z, hole.params.spin);
+                if (r <= rHorizonMulti[h_i] * 1.001) anyCaptured = true;
+                minR = r < minR ? r : minR;
+            }
+        }
+        if (anyCaptured) { captured = true; break; }
+        if (minR >= kEscapeRadius) { escaped = true; break; }
 
         const GeodesicState prev = s;
-        const Real tol = kRelTolerance * (r > 1.0 ? r : 1.0);
-        s = adaptiveStep(s, h, tol, kMinStep, kMaxStep,
-                          [&](const GeodesicState& st) { return geodesicRHS(st, bhParams); });
+        const Real tol = kRelTolerance * (minR > 1.0 ? minR : 1.0);
+        s = adaptiveStep(s, h, tol, kMinStep, kMaxStep, [&](const GeodesicState& st) {
+            if constexpr (SingleHole) {
+                return singleHoleGeodesicRHS(st, h0x, h0y, h0z, h0mass, h0spin);
+            } else {
+                return multiHoleGeodesicRHS(st, scene);
+            }
+        });
 
-        // Disk-plane crossing: the ray can cross the equatorial plane more
-        // than once over its whole path (strong lensing wraps the disk
-        // image above/below the shadow -- the photon-ring structure), but
-        // once *this* ray hits the opaque disk we stop, exactly like a
-        // horizon capture. Different pixels crossing at different points
-        // along their own paths is what produces the higher-order images,
-        // no extra bookkeeping needed.
-        if (diskParams.enabled && prev.z * s.z < 0.0) {
+        // Disk-plane crossing: every hole's disk lives in the shared z=0
+        // plane (see scene/scene.hpp), so one crossing check covers all of
+        // them; which (if any) hole's annulus the crossing point falls
+        // into is checked per-hole. The ray can cross this plane more than
+        // once over its whole path (strong lensing wraps disk images
+        // above/below a shadow -- the photon-ring structure), but once
+        // *this* ray hits an opaque disk we stop, exactly like a horizon
+        // capture. Different pixels crossing at different points along
+        // their own paths is what produces the higher-order images, no
+        // extra bookkeeping needed.
+        if (prev.z * s.z < 0.0) {
             const Real tFrac = prev.z / (prev.z - s.z); // in (0,1)
             const Real xc = prev.x + tFrac * (s.x - prev.x);
             const Real yc = prev.y + tFrac * (s.y - prev.y);
-            const Real rc = kerrSchildRadius(xc, yc, 0.0, bhParams.spin);
-            if (rc >= diskParams.innerRadius && rc <= diskParams.outerRadius) {
-                const Real ptc = prev.pt + tFrac * (s.pt - prev.pt);
-                const Real pxc = prev.px + tFrac * (s.px - prev.px);
-                const Real pyc = prev.py + tFrac * (s.py - prev.py);
-                const Real pzc = prev.pz + tFrac * (s.pz - prev.pz);
-                diskColor = shadeDisk(xc, yc, rc, bhParams, diskParams, ptc, pxc, pyc, pzc);
-                hitDisk = true;
-                break;
+            if constexpr (SingleHole) {
+                const BlackHoleInstance& h0 = scene.holes[0];
+                if (h0.diskEnabled) {
+                    const Real lx = xc - h0.x, ly = yc - h0.y;
+                    const Real rc = kerrSchildRadius(lx, ly, 0.0, h0.params.spin);
+                    if (rc >= h0.disk.innerRadius && rc <= h0.disk.outerRadius) {
+                        const Real ptc = prev.pt + tFrac * (s.pt - prev.pt);
+                        const Real pxc = prev.px + tFrac * (s.px - prev.px);
+                        const Real pyc = prev.py + tFrac * (s.py - prev.py);
+                        const Real pzc = prev.pz + tFrac * (s.pz - prev.pz);
+                        diskColor = shadeDisk(lx, ly, rc, h0.params, h0.disk, ptc, pxc, pyc, pzc);
+                        hitDisk = true;
+                    }
+                }
+            } else {
+                for (int h_i = 0; h_i < scene.count; ++h_i) {
+                    const BlackHoleInstance& hole = scene.holes[h_i];
+                    if (!hole.diskEnabled) continue;
+                    const Real lx = xc - hole.x, ly = yc - hole.y;
+                    const Real rc = kerrSchildRadius(lx, ly, 0.0, hole.params.spin);
+                    if (rc >= hole.disk.innerRadius && rc <= hole.disk.outerRadius) {
+                        const Real ptc = prev.pt + tFrac * (s.pt - prev.pt);
+                        const Real pxc = prev.px + tFrac * (s.px - prev.px);
+                        const Real pyc = prev.py + tFrac * (s.py - prev.py);
+                        const Real pzc = prev.pz + tFrac * (s.pz - prev.pz);
+                        diskColor = shadeDisk(lx, ly, rc, hole.params, hole.disk, ptc, pxc, pyc, pzc);
+                        hitDisk = true;
+                        break;
+                    }
+                }
             }
+            if (hitDisk) break;
         }
     }
-    // Exhausting the step budget only happens to rays lingering near the
+    // Exhausting the step budget only happens to rays lingering near a
     // photon sphere; overwhelmingly those fall in eventually, so treat this
     // the same as capture rather than leaving a stray escaped-looking pixel.
     if (!captured && !escaped && !hitDisk) {
@@ -102,10 +188,10 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
     if (hitDisk) {
         color = diskColor;
     } else if (!captured) {
-        // Far from the hole (escape radius = 60M, f ~ 2M/r ~ 3%) spacetime
-        // is close enough to flat that dx^i/dlambda ~= p^i ~= p_i; good
-        // enough to pick a background direction, not used for anything
-        // quantitative.
+        // Far from every hole (escape radius = 60M, f ~ 2M/r ~ 3%)
+        // spacetime is close enough to flat that dx^i/dlambda ~= p^i ~=
+        // p_i; good enough to pick a background direction, not used for
+        // anything quantitative.
         color = sampleBackground(Vec3(s.px, s.py, s.pz));
     }
 
@@ -124,11 +210,15 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
 } // namespace
 
 void renderFrame(unsigned char* d_rgba, int width, int height,
-                  const RenderCameraParams& cam, const BlackHoleParams& bh, const DiskParams& disk,
+                  const RenderCameraParams& cam, const Scene& scene,
                   cudaStream_t stream) {
     const dim3 block(16, 16);
     const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
-    raytraceKernel<<<grid, block, 0, stream>>>(d_rgba, width, height, cam, bh, disk);
+    if (scene.count <= 1) {
+        raytraceKernel<true><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene);
+    } else {
+        raytraceKernel<false><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene);
+    }
 }
 
 } // namespace bh
