@@ -51,8 +51,16 @@ void dumpFramePpm(const char* path, const unsigned char* rgba, int width, int he
 // Kerr-Schild Cartesian coordinates the renderer works in (fine for a
 // free-fly camera that starts and stays outside the strong-field region).
 struct CameraController {
-    bh::Vec3 position{0, 0, 25};
-    double yaw = 0.0;   // radians; yaw=0,pitch=0 looks down -z
+    // Starts at a low, inclined angle above the disk plane (z=0 -- see
+    // scene/scene.hpp), not pole-on: the disk's normal is world-Z, and a
+    // pole-on view (camera on the z-axis looking straight down it, e.g.
+    // yaw=pitch=0 from (0,0,D)) looks straight down the disk's face and
+    // never shows the light-bending wraparound above/below the shadow that
+    // an edge-on/inclined view does. This exact position/yaw combination
+    // was validated visually while diagnosing disk color (DESIGN.md
+    // section 16) to give that classic look.
+    bh::Vec3 position{30, 0, 7};
+    double yaw = -1.36; // radians
     double pitch = 0.0;
     double lastMouseX = 0.0, lastMouseY = 0.0;
     bool haveLastMouse = false;
@@ -197,9 +205,13 @@ int main() {
 
     CameraController controller;
     bh::Camera camera;
-    // A wider view by default when there's more than one hole to fit in frame.
+    // A wider, more elevated view by default when there's more than one
+    // hole to fit in frame -- overrides all three of the single-hole
+    // default's fields, since leaving yaw at its inclined-single-hole
+    // default here would look in the wrong direction entirely.
     if (scene.count > 1) {
         controller.position = bh::Vec3(0, 14, 30);
+        controller.yaw = 0.0;
         controller.pitch = -0.35;
     }
 
