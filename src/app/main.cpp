@@ -189,7 +189,7 @@ int main() {
     bool orbitsEnabled = scene.count > 1; // multi-hole scenes orbit by default; single hole has nothing to orbit
 
     bh::PlanetSystem planets;
-    bool planetsEnabled = true;
+    bool planetsEnabled = false; // off by default for now -- BH_PLANETS=1 to bring them back
     if (const char* v = std::getenv("BH_PLANETS")) planetsEnabled = std::atoi(v) != 0;
     if (planetsEnabled) bh::setupDefaultPlanets(planets, scene);
     bh::Real planetTimeScale = 4.0; // real seconds -> geometric time units, purely for a lively default orbital speed
@@ -221,6 +221,7 @@ int main() {
     if (const char* v = std::getenv("BH_DISK_OUTER")) scene.holes[0].disk.outerRadius = std::atof(v);
     if (const char* v = std::getenv("BH_DISK_TEMP")) scene.holes[0].disk.peakTemperatureK = std::atof(v);
     if (const char* v = std::getenv("BH_DISK_BRIGHTNESS")) scene.holes[0].disk.brightnessScale = std::atof(v);
+    if (std::getenv("BH_DEBUG_DISK_TEMP")) scene.holes[0].disk.debugTemperatureView = true;
     if (std::getenv("BH_DISK_OFF")) {
         for (int i = 0; i < scene.count; ++i) scene.holes[i].diskEnabled = false;
     }

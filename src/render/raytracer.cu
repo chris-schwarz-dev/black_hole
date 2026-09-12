@@ -10,7 +10,16 @@ namespace {
 
 // Perf-pass tuning constants (see DESIGN.md section 12 for the measurement
 // that motivated adaptive stepping over the original fixed-step heuristic).
-constexpr Real kEscapeRadius = 60.0;
+// Was 60 through Phase 1, sized for that era's much smaller default disk.
+// Framing the current default disk (outer radius = 10x ISCO, scene/disk.hpp)
+// needs a camera further out than that -- and a camera beyond kEscapeRadius
+// at frame start made every ray "escape" instantly with zero integration
+// (found by an oddly-instant render while diagnosing disk color, not by
+// inspection -- worth remembering that a render finishing suspiciously fast
+// usually means it did less work than intended, not that something got
+// faster). 250 comfortably covers the default scene from a well-framed
+// camera distance with room to spare.
+constexpr Real kEscapeRadius = 250.0;
 constexpr int kMaxSteps = 1000;    // accepted steps; adaptive stepping needs far fewer than the old fixed 4000
 constexpr Real kStepScale = 0.05;  // initial step guess = kStepScale * r
 constexpr Real kMinStep = 1e-5;
@@ -255,16 +264,34 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
         color = sampleBackground(Vec3(s.px, s.py, s.pz));
     }
 
+    // Tone-map on luminance and rescale all three channels by the same
+    // factor, rather than compressing R/G/B independently. Per-channel
+    // Reinhard was quietly desaturating everything bright -- three channels
+    // each getting their own nonlinear squash pulls a saturated color
+    // toward gray exactly where it's brightest (the hottest, most
+    // interesting part of the disk). Scaling uniformly preserves hue/chroma
+    // and only compresses brightness, which is all tone mapping is
+    // supposed to do.
+    color.x = color.x < 0.0 ? 0.0 : color.x;
+    color.y = color.y < 0.0 ? 0.0 : color.y;
+    color.z = color.z < 0.0 ? 0.0 : color.z;
+    const Real luminance = 0.2126 * color.x + 0.7152 * color.y + 0.0722 * color.z;
+    Real toneScale = 1.0;
+    if (luminance > 1e-8) {
+        const Real tonedLuminance = luminance / (1.0 + luminance); // Reinhard
+        toneScale = tonedLuminance / luminance;
+    }
+    const Vec3 toned = color * toneScale;
+
     const int idx = (py * width + px) * 4;
     auto toByte = [](Real c) -> unsigned char {
-        c = c < 0.0 ? 0.0 : c;
-        c = c / (1.0 + c); // Reinhard tone map: compresses highlights smoothly instead of hard-clipping to flat white
+        c = c < 0.0 ? 0.0 : (c > 1.0 ? 1.0 : c);
         c = pow(c, 1.0 / 2.2); // linear light -> gamma-encoded for display
         return static_cast<unsigned char>(c * 255.0 + 0.5);
     };
-    rgba[idx + 0] = toByte(color.x);
-    rgba[idx + 1] = toByte(color.y);
-    rgba[idx + 2] = toByte(color.z);
+    rgba[idx + 0] = toByte(toned.x);
+    rgba[idx + 1] = toByte(toned.y);
+    rgba[idx + 2] = toByte(toned.z);
     rgba[idx + 3] = 255;
 }
 

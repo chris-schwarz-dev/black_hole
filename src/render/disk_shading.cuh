@@ -64,8 +64,16 @@ __device__ inline Vec3 shadeDisk(Real x, Real y, Real r, const BlackHoleParams& 
                                   Real pt, Real px, Real py, Real pz) {
     const Real gFactor = diskRedshiftFactor(x, y, r, bh, pt, px, py, pz);
     const Real flux = diskFluxShape(r, disk.innerRadius);
-    const Real tEmit = disk.peakTemperatureK * pow(flux, 0.25);
+    // Color uses colorFalloffPower (see scene/disk.hpp), not the physical
+    // 0.25 -- brightness below still uses the raw flux, so this only
+    // affects hue, not exposure.
+    const Real tEmit = disk.peakTemperatureK * pow(flux, disk.colorFalloffPower);
     const Real tObs = gFactor * tEmit;
+
+    if (disk.debugTemperatureView) {
+        const Real v = tObs / disk.peakTemperatureK;
+        return Vec3(v < 0.0 ? 0.0 : v, v < 0.0 ? 0.0 : v, v < 0.0 ? 0.0 : v);
+    }
 
     const Real g2 = gFactor * gFactor;
     const Real intensity = disk.brightnessScale * flux * g2 * g2; // g^4: relativistic beaming

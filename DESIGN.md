@@ -475,18 +475,54 @@ needs to stay wider than "how slow is this dev GPU," not narrower.
 - **Reinhard tone mapping** (`c / (1+c)`) replacing the flat clamp-to-1
   before gamma encoding -- bright disk regions now compress smoothly into
   highlights instead of clipping flat white.
-- **Disk color saturation boost + lower default peak temperature**: real
-  blackbody colors are quite desaturated across most of the visible
-  temperature range (a 5000-9000K blackbody looks close to neutral white,
-  same as our own sun), which was reading as a flat gray/silver disk on
-  screen even with correct underlying physics. A mild artistic saturation
-  push and a lower default `peakTemperatureK` (9000 -> 7000) helped some but
-  not as much as hoped -- **this is the one area still honestly
-  under-polished**. The physics (temperature profile, redshift, beaming,
-  ISCO) is right; making the disk look as vivid as the physics warrants is
-  an open cosmetic task, probably better done interactively (watching a
-  live render while adjusting `BH_DISK_TEMP`/`BH_DISK_BRIGHTNESS`) than by
-  guessing at more constants blind.
+- **Disk color saturation boost + lower default peak temperature**: a first
+  attempt at the gray/silver-disk problem below, before actually
+  diagnosing it (see section 16) -- kept as a real, if minor, improvement.
+
+## 16. Disk color, actually diagnosed and fixed
+
+Section 15's saturation-boost/lower-peak-temperature tweak was a guess, and
+it didn't fix the real problem. Instead of guessing further, added a
+diagnostic: `DiskParams::debugTemperatureView` (env var
+`BH_DEBUG_DISK_TEMP=1`) renders observed temperature directly as grayscale
+(white = peak), bypassing color and brightness entirely. That showed the
+actual issue: at the disk's outer edge, temperature was still ~70-80% of
+peak, which after gamma correction (which brightens mid-tones a lot) reads
+as "basically white" -- there was never enough *range* across the visible
+disk for a color gradient to show up, regardless of saturation tricks. Two
+causes, both fixed:
+
+1. **The disk was too narrow relative to its inner radius** (outer/inner
+   ratio ~3x) for the physical `flux^0.25` falloff to drop far by the outer
+   edge. `applyIscoDefault()` now sets `outerRadius = innerRadius * 10`,
+   giving the temperature profile room to actually cool toward the edge.
+2. **Also added `DiskParams::colorFalloffPower`** (default 0.6, vs. the
+   physically-derived 0.25): color now uses `peakK * flux^colorFalloffPower`
+   while brightness still uses the real `flux` directly, unaffected. This is
+   a labeled, deliberate cheat for visual contrast, not a physical claim --
+   the falloff people expect from pictures of accretion disks is steeper
+   than pure Stefan-Boltzmann gives at any reasonable disk size once
+   redshift/beaming and display gamma are accounted for.
+
+Also fixed while re-tuning: the render kernel's escape radius was a
+leftover constant (60M) sized for the old, much smaller default disk.
+Framing the new wider disk needs a camera further out than 60M, and a
+camera that starts beyond the escape radius makes every ray "escape"
+instantly with zero integration -- caught by an oddly-instant render while
+testing camera placement, not by inspection (worth remembering: a render
+finishing suspiciously fast usually means it did less work than intended,
+not that something got faster). Raised to 250.
+
+Also switched tone mapping from **per-channel** to **luminance-based**
+Reinhard: compute luminance, tone-map that scalar, then scale all three
+channels by the same factor, rather than compressing R/G/B independently.
+Per-channel compression pulls a saturated color toward gray exactly where
+it's brightest -- the hottest, most interesting part of the disk -- which
+was fighting against every other fix here.
+
+Result, visually confirmed: a real white-hot-near-the-shadow to
+orange-to-dark-red-at-the-outer-edge gradient, the classic accretion disk
+look, rather than the previous flat gray/silver ring.
 
 **A benchmarking mistake worth remembering**: partway through this work a
 suspected ~30x single-hole regression was chased for a while (compile-time

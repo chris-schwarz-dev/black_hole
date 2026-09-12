@@ -53,14 +53,16 @@ camera control responsive on hardware far from real-time.
 - `BH_SPIN=0.0-0.999` — initial spin of hole 0 (dimensionless, `a/M`).
 - `BH_ORBITS=0|1` — force orbital motion off/on.
 - `BH_PLANETS=0|1` — disable/enable the default orbiting bodies (default
-  on: two on stable circular orbits, one deliberately on a decaying orbit
-  that plunges in during normal viewing).
+  **off** for now; when on: two on stable circular orbits, one deliberately
+  on a decaying orbit that plunges in during normal viewing).
 - `BH_PLANET_TIME_SCALE=<real seconds -> geometric time units>` (default 4).
 - `BH_DISK_OFF=1` — disable the disk(s) at startup.
 - `BH_DISK_OUTER=<M>`, `BH_DISK_TEMP=<Kelvin>`, `BH_DISK_BRIGHTNESS=<scale>`
-  — tune hole 0's disk (peak temperature and overall brightness are still
-  somewhat rough — see DESIGN.md section 15 — these are the knobs to
-  experiment with).
+  — tune hole 0's disk (default outer radius is 10x its ISCO; default peak
+  temperature 7000K — see DESIGN.md section 16 for how these were tuned).
+- `BH_DEBUG_DISK_TEMP=1` — diagnostic: render the disk's observed
+  temperature directly as grayscale (white = peak) instead of color, useful
+  when retuning `BH_DISK_TEMP`/`BH_DISK_OUTER`.
 - `BH_DYNAMIC_RES=0` — disable dynamic resolution scaling (always render at
   full resolution).
 
