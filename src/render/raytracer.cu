@@ -136,6 +136,14 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
         // planet passing in front of the disk (from the camera's point of
         // view along this bent ray) occludes it, which is the physically
         // sensible default for a solid opaque body.
+        //
+        // A planet near capture is rendered as an ellipsoid stretched along
+        // the direction toward its nearest hole (Planet::stretchFactor,
+        // computed host-side in scene/planet.hpp) -- a cheap approximate
+        // stand-in for tidal disruption/spaghettification, done by scaling
+        // down the radial component of the hit test's offset vector before
+        // measuring it against the sphere radius (equivalent to testing
+        // against an ellipsoid without ever building one explicitly).
         {
             const Real segX = s.x - prev.x, segY = s.y - prev.y, segZ = s.z - prev.z;
             const Real segLen2 = segX * segX + segY * segY + segZ * segZ;
@@ -150,7 +158,23 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
                 }
                 const Real cx = prev.x + t * segX, cy = prev.y + t * segY, cz = prev.z + t * segZ;
                 const Real dx = cx - pl.state.x, dy = cy - pl.state.y, dz = cz - pl.state.z;
-                if (dx * dx + dy * dy + dz * dz <= pl.radius * pl.radius) {
+
+                Real testDx = dx, testDy = dy, testDz = dz;
+                if (pl.stretchFactor > 1.0) {
+                    const BlackHoleInstance& nh = scene.holes[pl.nearestHole];
+                    Vec3 radial = Vec3(pl.state.x - nh.x, pl.state.y - nh.y, pl.state.z - nh.z).normalized();
+                    const Real radialComp = dx * radial.x + dy * radial.y + dz * radial.z;
+                    const Real invStretch = 1.0 / pl.stretchFactor;
+                    // Shrink the radial component by the stretch factor
+                    // before testing against the plain sphere radius --
+                    // equivalent to the true offset needing to be that much
+                    // further out along the radial axis to count as a miss.
+                    testDx = dx - radialComp * radial.x + radialComp * radial.x * invStretch;
+                    testDy = dy - radialComp * radial.y + radialComp * radial.y * invStretch;
+                    testDz = dz - radialComp * radial.z + radialComp * radial.z * invStretch;
+                }
+
+                if (testDx * testDx + testDy * testDy + testDz * testDz <= pl.radius * pl.radius) {
                     const Vec3 normal = Vec3(dx, dy, dz).normalized();
                     const Vec3 rayDir = Vec3(segX, segY, segZ).normalized();
                     Real diffuse = -normal.dot(rayDir);
@@ -233,9 +257,10 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
 
     const int idx = (py * width + px) * 4;
     auto toByte = [](Real c) -> unsigned char {
-        c = c < 0.0 ? 0.0 : (c > 1.0 ? 1.0 : c);
-        c = pow(c, 1.0 / 2.2); // linear light -> gamma-encoded for display; everything above is computed in linear
-        return static_cast<unsigned char>(c * 255.0);
+        c = c < 0.0 ? 0.0 : c;
+        c = c / (1.0 + c); // Reinhard tone map: compresses highlights smoothly instead of hard-clipping to flat white
+        c = pow(c, 1.0 / 2.2); // linear light -> gamma-encoded for display
+        return static_cast<unsigned char>(c * 255.0 + 0.5);
     };
     rgba[idx + 0] = toByte(color.x);
     rgba[idx + 1] = toByte(color.y);

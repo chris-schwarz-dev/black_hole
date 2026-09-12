@@ -454,6 +454,40 @@ orbit and the deliberately-plunging one disappear (captured) over ~16
 frames. Worth remembering: any dt-based safety threshold in this codebase
 needs to stay wider than "how slow is this dev GPU," not narrower.
 
+## 15. Performance / quality-of-life pass
+
+- **Dynamic resolution scaling**: renders at 45% linear resolution (~20% of
+  the pixels) while the camera is actively being flown (mouse-look beyond a
+  small jitter threshold, or any movement key held), snapping back to full
+  resolution the instant it's still. Free to add: `display/window.cpp`
+  already uses `GL_LINEAR` texture filtering, so handing `presentFrame` a
+  smaller buffer and letting the existing textured-quad blit stretch it to
+  fill the window *is* the upscale step -- no separate upscale code needed.
+  This is the single biggest interactive-usability lever available without
+  touching the physics/integrator (see the perf numbers in sections 12-13:
+  a renderer this far from real-time needs camera movement itself to stay
+  responsive even if the settled image takes a while).
+- **Startup controls printout**, since the key bindings had only ever lived
+  in code comments.
+- **F12 screenshot key** (`screenshot_NNN.ppm` in the working directory),
+  reusing the same PPM writer the `BH_DUMP_PPM` env var already used for
+  scripted testing.
+- **Reinhard tone mapping** (`c / (1+c)`) replacing the flat clamp-to-1
+  before gamma encoding -- bright disk regions now compress smoothly into
+  highlights instead of clipping flat white.
+- **Disk color saturation boost + lower default peak temperature**: real
+  blackbody colors are quite desaturated across most of the visible
+  temperature range (a 5000-9000K blackbody looks close to neutral white,
+  same as our own sun), which was reading as a flat gray/silver disk on
+  screen even with correct underlying physics. A mild artistic saturation
+  push and a lower default `peakTemperatureK` (9000 -> 7000) helped some but
+  not as much as hoped -- **this is the one area still honestly
+  under-polished**. The physics (temperature profile, redshift, beaming,
+  ISCO) is right; making the disk look as vivid as the physics warrants is
+  an open cosmetic task, probably better done interactively (watching a
+  live render while adjusting `BH_DISK_TEMP`/`BH_DISK_BRIGHTNESS`) than by
+  guessing at more constants blind.
+
 **A benchmarking mistake worth remembering**: partway through this work a
 suspected ~30x single-hole regression was chased for a while (compile-time
 kernel dispatch via `if constexpr`, scalar-unpacking hole data to avoid

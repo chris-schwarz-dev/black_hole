@@ -14,7 +14,7 @@ namespace bh {
 struct DiskParams {
     Real innerRadius = 6.0;   // set from the spin-dependent ISCO -- see applyIscoDefault()
     Real outerRadius = 20.0;
-    Real peakTemperatureK = 9000.0;
+    Real peakTemperatureK = 7000.0;
     // Tuned against the now-normalized diskFluxShape() (peaks at 1.0, see
     // render/disk_shading.cuh) -- expect some blown-out white right at the
     // brightest, most-blueshifted point, same as real disk renders; that's

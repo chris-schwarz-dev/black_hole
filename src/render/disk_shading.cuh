@@ -69,7 +69,23 @@ __device__ inline Vec3 shadeDisk(Real x, Real y, Real r, const BlackHoleParams& 
 
     const Real g2 = gFactor * gFactor;
     const Real intensity = disk.brightnessScale * flux * g2 * g2; // g^4: relativistic beaming
-    return blackbodyColor(tObs) * intensity;
+
+    // Real blackbody colors are quite desaturated (most of the visible
+    // temperature range reads as near-white), which reads as flat/gray on
+    // screen even though the underlying physics is correct -- see
+    // DESIGN.md section 13. A mild artistic saturation boost (push each
+    // channel away from the luminance-gray point) makes the temperature
+    // gradient actually visible without changing where in the image any of
+    // this comes from.
+    const Vec3 base = blackbodyColor(tObs);
+    const Real luma = 0.2126 * base.x + 0.7152 * base.y + 0.0722 * base.z;
+    constexpr Real kSaturationBoost = 1.6;
+    const Vec3 saturated(luma + (base.x - luma) * kSaturationBoost,
+                          luma + (base.y - luma) * kSaturationBoost,
+                          luma + (base.z - luma) * kSaturationBoost);
+    return Vec3(saturated.x < 0.0 ? 0.0 : saturated.x, saturated.y < 0.0 ? 0.0 : saturated.y,
+                saturated.z < 0.0 ? 0.0 : saturated.z) *
+           intensity;
 }
 
 } // namespace bh

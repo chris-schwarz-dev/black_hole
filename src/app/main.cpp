@@ -71,7 +71,11 @@ struct CameraController {
         cam.up = up;
     }
 
-    void update(GLFWwindow* w, double dt) {
+    // Returns true if the camera actually moved/looked around this call --
+    // used to drive dynamic resolution scaling (see main()).
+    bool update(GLFWwindow* w, double dt) {
+        bool moved = false;
+
         double mx, my;
         glfwGetCursorPos(w, &mx, &my);
         if (!haveLastMouse) {
@@ -79,9 +83,13 @@ struct CameraController {
             lastMouseY = my;
             haveLastMouse = true;
         }
+        const double dx = mx - lastMouseX, dy = my - lastMouseY;
+        if (dx * dx + dy * dy > 0.25) { // ignore sub-pixel jitter so resolution doesn't flicker while "still"
+            moved = true;
+        }
         const double sensitivity = 0.0025;
-        yaw += (mx - lastMouseX) * sensitivity;
-        pitch -= (my - lastMouseY) * sensitivity;
+        yaw += dx * sensitivity;
+        pitch -= dy * sensitivity;
         const double pitchLimit = 1.5; // a bit under 90 degrees
         pitch = std::clamp(pitch, -pitchLimit, pitchLimit);
         lastMouseX = mx;
@@ -94,12 +102,20 @@ struct CameraController {
         if (glfwGetKey(w, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) speed *= 4.0;
         const double step = speed * dt;
 
-        if (glfwGetKey(w, GLFW_KEY_W) == GLFW_PRESS) position = position + tmp.forward * step;
-        if (glfwGetKey(w, GLFW_KEY_S) == GLFW_PRESS) position = position - tmp.forward * step;
-        if (glfwGetKey(w, GLFW_KEY_D) == GLFW_PRESS) position = position + tmp.right * step;
-        if (glfwGetKey(w, GLFW_KEY_A) == GLFW_PRESS) position = position - tmp.right * step;
-        if (glfwGetKey(w, GLFW_KEY_SPACE) == GLFW_PRESS) position = position + bh::Vec3(0, 1, 0) * step;
-        if (glfwGetKey(w, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) position = position - bh::Vec3(0, 1, 0) * step;
+        const bool keys[] = {
+            glfwGetKey(w, GLFW_KEY_W) == GLFW_PRESS, glfwGetKey(w, GLFW_KEY_S) == GLFW_PRESS,
+            glfwGetKey(w, GLFW_KEY_D) == GLFW_PRESS, glfwGetKey(w, GLFW_KEY_A) == GLFW_PRESS,
+            glfwGetKey(w, GLFW_KEY_SPACE) == GLFW_PRESS, glfwGetKey(w, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS,
+        };
+        if (keys[0]) position = position + tmp.forward * step;
+        if (keys[1]) position = position - tmp.forward * step;
+        if (keys[2]) position = position + tmp.right * step;
+        if (keys[3]) position = position - tmp.right * step;
+        if (keys[4]) position = position + bh::Vec3(0, 1, 0) * step;
+        if (keys[5]) position = position - bh::Vec3(0, 1, 0) * step;
+        for (bool k : keys) moved = moved || k;
+
+        return moved;
     }
 };
 
@@ -121,12 +137,24 @@ int main() {
         return EXIT_FAILURE;
     }
 
+    std::printf(
+        "[black_hole] controls:\n"
+        "  WASD / Space / Ctrl  move       mouse  look     Shift  move faster\n"
+        "  [ ]   decrease/increase hole 0 spin      K  toggle disk(s)\n"
+        "  O     toggle orbital motion (multi-hole scenes)\n"
+        "  F12   save a screenshot (screenshot_NNN.ppm, this directory)\n"
+        "  Esc   quit\n");
+
     constexpr int kInitWidth = 1280;
     constexpr int kInitHeight = 720;
 
     bh::GLWindow window(kInitWidth, kInitHeight, "black_hole - Kerr / multi-black-hole geodesic ray tracer");
     glfwSetInputMode(window.nativeHandle(), GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 
+    // Buffers are sized to the window's framebuffer (the most pixels we'll
+    // ever need), but a given frame may render fewer than that -- see the
+    // dynamic resolution scaling below, main QoL/perf lever for a renderer
+    // whose per-pixel cost is this high (DESIGN.md section 8/12/13).
     unsigned char* d_rgba = nullptr;
     unsigned char* h_rgba = nullptr;
     int bufWidth = 0, bufHeight = 0;
@@ -141,6 +169,18 @@ int main() {
         bufHeight = height;
     };
     reallocateBuffers(kInitWidth, kInitHeight);
+
+    // Dynamic resolution scaling: render at a fraction of the window's
+    // pixel count while the camera is actively being flown (mouse-look or
+    // WASD/etc held down), snapping back to full resolution once it's
+    // still. The existing GL presentation already bilinearly upscales
+    // whatever size texture it's given to fill the window (display/window.cpp
+    // sets GL_LINEAR filtering), so this needs no separate upscale step --
+    // just render fewer pixels and hand that smaller buffer to presentFrame.
+    bh::Real renderScale = 1.0;
+    const bh::Real kMovingRenderScale = 0.45;
+    bool dynamicResEnabled = true;
+    if (const char* v = std::getenv("BH_DYNAMIC_RES")) dynamicResEnabled = std::atoi(v) != 0;
 
     const char* numHolesEnv = std::getenv("BH_NUM_HOLES");
     const int numHoles = numHolesEnv ? std::atoi(numHolesEnv) : 1;
@@ -192,6 +232,8 @@ int main() {
     auto lastFrameTime = std::chrono::steady_clock::now();
 
     bool bracketLeftDown = false, bracketRightDown = false, diskKeyDown = false, orbitKeyDown = false;
+    bool screenshotKeyDown = false;
+    int screenshotCount = 0;
 
     while (!window.shouldClose()) {
         window.pollEvents();
@@ -204,8 +246,9 @@ int main() {
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::chrono::duration<double>(now - lastFrameTime).count();
         lastFrameTime = now;
-        controller.update(nativeWindow, dt);
+        const bool cameraMoved = controller.update(nativeWindow, dt);
         controller.applyTo(camera);
+        renderScale = (dynamicResEnabled && cameraMoved) ? kMovingRenderScale : 1.0;
 
         // Live spin adjustment on hole 0 (edge-triggered so holding the key doesn't spam the console).
         const bool leftNow = glfwGetKey(nativeWindow, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS;
@@ -240,6 +283,10 @@ int main() {
         }
         orbitKeyDown = orbitKeyNow;
 
+        const bool screenshotKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_F12) == GLFW_PRESS;
+        const bool takeScreenshot = screenshotKeyNow && !screenshotKeyDown;
+        screenshotKeyDown = screenshotKeyNow;
+
         // Clamp rather than skip: on slow hardware (this dev machine
         // included -- see DESIGN.md section 12/13) a single frame can
         // easily take longer than naive "stall" thresholds like 0.5s, and
@@ -265,6 +312,9 @@ int main() {
             reallocateBuffers(fbWidth, fbHeight);
         }
 
+        const int renderWidth = std::max(1, static_cast<int>(bufWidth * renderScale));
+        const int renderHeight = std::max(1, static_cast<int>(bufHeight * renderScale));
+
         const bh::CameraTetrad tetrad = bh::computeStaticTetrad(camera, scene);
         bh::RenderCameraParams renderCam{};
         renderCam.camX = camera.position.x; renderCam.camY = camera.position.y; renderCam.camZ = camera.position.z;
@@ -273,16 +323,24 @@ int main() {
         renderCam.e2t = tetrad.e2t; renderCam.e2x = tetrad.e2x; renderCam.e2y = tetrad.e2y; renderCam.e2z = tetrad.e2z;
         renderCam.e3t = tetrad.e3t; renderCam.e3x = tetrad.e3x; renderCam.e3y = tetrad.e3y; renderCam.e3z = tetrad.e3z;
         renderCam.tanHalfFov = std::tan(camera.verticalFovRadians * 0.5);
+        // Aspect uses the true window size, not renderWidth/renderHeight --
+        // both are scaled by the same factor so it comes out the same, but
+        // this way rounding from the int cast never introduces a stretch.
         renderCam.aspect = static_cast<double>(bufWidth) / static_cast<double>(bufHeight);
 
-        bh::renderFrame(d_rgba, bufWidth, bufHeight, renderCam, scene, planets, /*stream=*/0);
-        const size_t bytes = static_cast<size_t>(bufWidth) * static_cast<size_t>(bufHeight) * 4;
+        bh::renderFrame(d_rgba, renderWidth, renderHeight, renderCam, scene, planets, /*stream=*/0);
+        const size_t bytes = static_cast<size_t>(renderWidth) * static_cast<size_t>(renderHeight) * 4;
         checkCuda(cudaMemcpy(h_rgba, d_rgba, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
 
-        window.presentFrame(h_rgba, bufWidth, bufHeight);
+        window.presentFrame(h_rgba, renderWidth, renderHeight);
 
         if (dumpPathEnv && frame == dumpAtFrame) {
-            dumpFramePpm(dumpPathEnv, h_rgba, bufWidth, bufHeight);
+            dumpFramePpm(dumpPathEnv, h_rgba, renderWidth, renderHeight);
+        }
+        if (takeScreenshot) {
+            char path[64];
+            std::snprintf(path, sizeof(path), "screenshot_%03d.ppm", screenshotCount++);
+            dumpFramePpm(path, h_rgba, renderWidth, renderHeight);
         }
 
         ++frame;
@@ -290,8 +348,8 @@ int main() {
         const auto fpsNow = std::chrono::steady_clock::now();
         const std::chrono::duration<double> elapsed = fpsNow - lastFpsPrint;
         if (elapsed.count() >= 1.0) {
-            std::printf("[black_hole] %.2f fps (%dx%d, holes=%d, spin0=%.2f)\n",
-                        framesSinceFpsPrint / elapsed.count(), bufWidth, bufHeight,
+            std::printf("[black_hole] %.2f fps (%dx%d of %dx%d, holes=%d, spin0=%.2f)\n",
+                        framesSinceFpsPrint / elapsed.count(), renderWidth, renderHeight, bufWidth, bufHeight,
                         scene.count, scene.holes[0].params.spin);
             framesSinceFpsPrint = 0;
             lastFpsPrint = fpsNow;

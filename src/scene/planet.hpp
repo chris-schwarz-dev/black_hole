@@ -24,6 +24,13 @@ struct Planet {
     Real radius = 0.4;
     Vec3 color{0.85, 0.65, 0.35};
     bool alive = true;
+    // Updated each frame by updatePlanets(): how elongated (radially,
+    // toward/away from the nearest hole) this planet should render as it
+    // nears capture -- a cheap approximate stand-in for tidal
+    // disruption/spaghettification, not a real geodesic-deviation
+    // simulation. 1.0 = unstretched sphere.
+    Real stretchFactor = 1.0;
+    int nearestHole = 0;
 };
 
 struct PlanetSystem {
@@ -75,15 +82,33 @@ inline void updatePlanets(PlanetSystem& sys, const Scene& scene, Real dtCoordina
             p.state = rk4Step(p.state, h, [&](const GeodesicState& st) { return sceneGeodesicRHS(st, scene); });
         }
 
+        // Track distance to the nearest hole (in units of that hole's own
+        // horizon radius, so the stretch ramp means the same thing
+        // regardless of which hole's mass) both to decide capture and to
+        // drive the tidal-stretch visual as it gets close.
+        Real bestRatio = 1e300;
         for (int hIdx = 0; hIdx < scene.count; ++hIdx) {
             const BlackHoleInstance& hole = scene.holes[hIdx];
             const Real r = kerrSchildRadius(p.state.x - hole.x, p.state.y - hole.y, p.state.z - hole.z, hole.params.spin);
             const Real rHorizon = outerHorizonRadius(hole.params);
-            if (r <= rHorizon * 1.5) {
-                p.alive = false;
-                break;
+            const Real ratio = r / rHorizon;
+            if (ratio < bestRatio) {
+                bestRatio = ratio;
+                p.nearestHole = hIdx;
             }
         }
+        if (bestRatio <= 1.5) {
+            p.alive = false;
+            continue;
+        }
+        // Ramp stretch from 1x (ratio >= 4, "far") up to 3.5x (ratio == 1.5,
+        // about to be consumed). Quadratic so it stays subtle until the
+        // final approach, then escalates -- more dramatic right at the end
+        // rather than a uniform stretch the whole way in.
+        const Real farRatio = 4.0, nearRatio = 1.5;
+        Real t = (farRatio - bestRatio) / (farRatio - nearRatio);
+        t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+        p.stretchFactor = 1.0 + t * t * 2.5;
     }
 }
 
