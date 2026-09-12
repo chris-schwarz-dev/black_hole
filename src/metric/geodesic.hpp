@@ -20,6 +20,24 @@ struct GeodesicState {
     BH_HOST_DEVICE GeodesicState operator*(Real s) const {
         return {t * s, x * s, y * s, z * s, pt * s, px * s, py * s, pz * s};
     }
+
+    // "How different are these two states" for adaptive step-size control
+    // (integrator/rkf45.hpp) -- max absolute component difference. Position
+    // and momentum are both O(1)-ish in these units (M=1), so a single
+    // shared scale is fine; revisit if that stops being true (e.g. a scene
+    // spanning wildly different distance scales).
+    BH_HOST_DEVICE Real errorNorm(const GeodesicState& o) const {
+        auto ad = [](Real v) { return v < 0.0 ? -v : v; };
+        Real e = ad(t - o.t);
+        e = ad(x - o.x) > e ? ad(x - o.x) : e;
+        e = ad(y - o.y) > e ? ad(y - o.y) : e;
+        e = ad(z - o.z) > e ? ad(z - o.z) : e;
+        e = ad(pt - o.pt) > e ? ad(pt - o.pt) : e;
+        e = ad(px - o.px) > e ? ad(px - o.px) : e;
+        e = ad(py - o.py) > e ? ad(py - o.py) : e;
+        e = ad(pz - o.pz) > e ? ad(pz - o.pz) : e;
+        return e;
+    }
 };
 
 namespace detail {
@@ -33,50 +51,6 @@ BH_HOST_DEVICE inline Real contractSymmetric(const Metric4& m, Real pt, Real px,
            m.zz * pz * pz;
 }
 
-// d(g^{mu nu})/dx^axis by central finite difference (axis: 0=x, 1=y, 2=z).
-// Kerr-Schild is stationary (no t-dependence), so there's no time
-// derivative to take.
-//
-// Finite differences are a deliberate choice for Phase 1, not a placeholder
-// forgotten in a hurry: closed-form analytic derivatives of g^{mu nu} exist
-// (worked out in docs/kerr_schild_derivatives.md as a documented future
-// optimization) but expand into a few dozen terms, and hand-coding those
-// risks a silent sign or algebra error in exactly the computation this
-// whole project is about getting right -- light bending is the one thing
-// that has to be correct, not just "looks plausible". A central difference
-// of an already-validated, ten-line metric function is trivially correct to
-// O(h^2) by construction. Revisit this once profiling says it's worth it
-// (see DESIGN.md section 8's precision/perf notes).
-BH_HOST_DEVICE inline Metric4 metricDerivative(Real x, Real y, Real z, const BlackHoleParams& bh, int axis) {
-    const Real r = kerrSchildRadius(x, y, z, bh.spin);
-    const Real h = 1e-5 * (r > 1.0 ? r : 1.0);
-
-    Real xp = x, yp = y, zp = z;
-    Real xm = x, ym = y, zm = z;
-    switch (axis) {
-        case 0: xp += h; xm -= h; break;
-        case 1: yp += h; ym -= h; break;
-        default: zp += h; zm -= h; break;
-    }
-
-    const Metric4 gp = contravariantMetric(xp, yp, zp, bh);
-    const Metric4 gm = contravariantMetric(xm, ym, zm, bh);
-    const Real inv2h = 1.0 / (2.0 * h);
-
-    Metric4 d;
-    d.tt = (gp.tt - gm.tt) * inv2h;
-    d.tx = (gp.tx - gm.tx) * inv2h;
-    d.ty = (gp.ty - gm.ty) * inv2h;
-    d.tz = (gp.tz - gm.tz) * inv2h;
-    d.xx = (gp.xx - gm.xx) * inv2h;
-    d.xy = (gp.xy - gm.xy) * inv2h;
-    d.xz = (gp.xz - gm.xz) * inv2h;
-    d.yy = (gp.yy - gm.yy) * inv2h;
-    d.yz = (gp.yz - gm.yz) * inv2h;
-    d.zz = (gp.zz - gm.zz) * inv2h;
-    return d;
-}
-
 } // namespace detail
 
 // dState/dlambda from Hamilton's equations for H = 1/2 g^{mu nu} p_mu p_nu:
@@ -86,6 +60,12 @@ BH_HOST_DEVICE inline Metric4 metricDerivative(Real x, Real y, Real z, const Bla
 // derivative is exactly zero rather than an integrated approximation to
 // zero -- free accuracy, and a built-in correctness check: p_t should stay
 // bit-for-bit constant along every ray.
+//
+// Uses the analytic metric derivatives (metric/kerr_schild.hpp), validated
+// at startup against the finite-difference version by
+// checkAnalyticMetricDerivatives() -- see app/main.cpp. This used to be
+// finite-difference itself (see git history / DESIGN.md section 12); this
+// is the Phase-1-perf-pass version.
 BH_HOST_DEVICE inline GeodesicState geodesicRHS(const GeodesicState& s, const BlackHoleParams& bh) {
     const Metric4 g = contravariantMetric(s.x, s.y, s.z, bh);
 
@@ -95,14 +75,12 @@ BH_HOST_DEVICE inline GeodesicState geodesicRHS(const GeodesicState& s, const Bl
     d.y = g.ty * s.pt + g.xy * s.px + g.yy * s.py + g.yz * s.pz;
     d.z = g.tz * s.pt + g.xz * s.px + g.yz * s.py + g.zz * s.pz;
 
-    const Metric4 dgx = detail::metricDerivative(s.x, s.y, s.z, bh, 0);
-    const Metric4 dgy = detail::metricDerivative(s.x, s.y, s.z, bh, 1);
-    const Metric4 dgz = detail::metricDerivative(s.x, s.y, s.z, bh, 2);
+    const MetricDerivatives dg = contravariantMetricDerivatives(s.x, s.y, s.z, bh);
 
     d.pt = 0.0;
-    d.px = -0.5 * detail::contractSymmetric(dgx, s.pt, s.px, s.py, s.pz);
-    d.py = -0.5 * detail::contractSymmetric(dgy, s.pt, s.px, s.py, s.pz);
-    d.pz = -0.5 * detail::contractSymmetric(dgz, s.pt, s.px, s.py, s.pz);
+    d.px = -0.5 * detail::contractSymmetric(dg.dx, s.pt, s.px, s.py, s.pz);
+    d.py = -0.5 * detail::contractSymmetric(dg.dy, s.pt, s.px, s.py, s.pz);
+    d.pz = -0.5 * detail::contractSymmetric(dg.dz, s.pt, s.px, s.py, s.pz);
     return d;
 }
 

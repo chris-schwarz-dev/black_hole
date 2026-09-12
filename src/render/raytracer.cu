@@ -1,20 +1,20 @@
 #include "render/raytracer.cuh"
 
-#include "integrator/rk4.hpp"
+#include "integrator/rkf45.hpp"
 #include "metric/geodesic.hpp"
 #include "render/background.cuh"
 
 namespace bh {
 namespace {
 
-// Phase 1 tuning constants. All heuristic (see rk4.hpp / geodesic.hpp
-// comments) and expected to be revisited once there's a reason to
-// (real-time perf work in a later phase, per DESIGN.md section 8).
+// Perf-pass tuning constants (see DESIGN.md section 12 for the measurement
+// that motivated adaptive stepping over the original fixed-step heuristic).
 constexpr Real kEscapeRadius = 60.0;
-constexpr int kMaxSteps = 4000;
-constexpr Real kStepScale = 0.02; // step size = kStepScale * r: small near the hole, large far away
-constexpr Real kMinStep = 0.01;
-constexpr Real kMaxStep = 1.0;
+constexpr int kMaxSteps = 1000;    // accepted steps; adaptive stepping needs far fewer than the old fixed 4000
+constexpr Real kStepScale = 0.05;  // initial step guess = kStepScale * r
+constexpr Real kMinStep = 1e-5;
+constexpr Real kMaxStep = 3.0;
+constexpr Real kRelTolerance = 1e-8; // error tolerance, scaled by distance from the hole
 
 __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
                                 RenderCameraParams cam, BlackHoleParams bhParams) {
@@ -48,6 +48,10 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
 
     const Real rHorizon = outerHorizonRadius(bhParams);
 
+    Real h = kStepScale * kerrSchildRadius(s.x, s.y, s.z, bhParams.spin);
+    if (h < kMinStep) h = kMinStep;
+    if (h > kMaxStep) h = kMaxStep;
+
     bool captured = false;
     bool escaped = false;
     for (int i = 0; i < kMaxSteps; ++i) {
@@ -55,11 +59,9 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
         if (r <= rHorizon * 1.001) { captured = true; break; }
         if (r >= kEscapeRadius) { escaped = true; break; }
 
-        Real h = kStepScale * r;
-        if (h < kMinStep) h = kMinStep;
-        if (h > kMaxStep) h = kMaxStep;
-
-        s = rk4Step(s, h, [&](const GeodesicState& st) { return geodesicRHS(st, bhParams); });
+        const Real tol = kRelTolerance * (r > 1.0 ? r : 1.0);
+        s = adaptiveStep(s, h, tol, kMinStep, kMaxStep,
+                          [&](const GeodesicState& st) { return geodesicRHS(st, bhParams); });
     }
     // Exhausting the step budget only happens to rays lingering near the
     // photon sphere; overwhelmingly those fall in eventually, so treat this

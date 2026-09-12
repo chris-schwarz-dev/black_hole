@@ -103,6 +103,18 @@ struct CameraController {
 } // namespace
 
 int main() {
+    // Cross-check the analytic metric derivatives (metric/kerr_schild.hpp)
+    // against finite differences before trusting them for a single frame --
+    // see docs/kerr_schild_derivatives.md and DESIGN.md section 12.
+    const double derivCheck = bh::checkAnalyticMetricDerivatives();
+    std::printf("[black_hole] analytic metric derivative check: max relative error %.3e\n", derivCheck);
+    if (derivCheck > 1e-6) {
+        std::fprintf(stderr, "[black_hole] analytic metric derivatives disagree with finite differences "
+                              "by more than expected -- refusing to render with them. "
+                              "See docs/kerr_schild_derivatives.md.\n");
+        return EXIT_FAILURE;
+    }
+
     constexpr int kInitWidth = 1280;
     constexpr int kInitHeight = 720;
 
