@@ -62,8 +62,17 @@ struct CameraController {
     bh::Vec3 position{30, 0, 7};
     double yaw = -1.36; // radians
     double pitch = 0.0;
+    // Rotates right/up around the forward axis. 0 gave a disk that wraps
+    // *vertically* over the shadow (its long, un-foreshortened axis -- world
+    // Y here -- mapped straight to screen-up); most popular renders show it
+    // wrapping horizontally instead (like Saturn's rings edge-on). pi/2
+    // swaps which screen axis each disk axis maps to, without moving the
+    // camera or touching the disk's actual orientation (still exactly
+    // perpendicular to the spin axis -- see the reply this shipped with).
+    double roll = 1.5707963267948966; // pi/2
     double lastMouseX = 0.0, lastMouseY = 0.0;
     bool haveLastMouse = false;
+    bool mouseLookEnabled = false; // off by default -- see the M key / BH_MOUSE_LOOK
 
     void applyTo(bh::Camera& cam) const {
         const double cy = std::cos(yaw), sy = std::sin(yaw);
@@ -71,8 +80,13 @@ struct CameraController {
         bh::Vec3 forward(sy * cp, sp, -cy * cp);
         forward = forward.normalized();
         const bh::Vec3 worldUp(0, 1, 0);
-        bh::Vec3 right = forward.cross(worldUp).normalized();
-        bh::Vec3 up = right.cross(forward).normalized();
+        bh::Vec3 right0 = forward.cross(worldUp).normalized();
+        bh::Vec3 up0 = right0.cross(forward).normalized();
+
+        const double cr = std::cos(roll), sr = std::sin(roll);
+        bh::Vec3 right = right0 * cr + up0 * sr;
+        bh::Vec3 up = up0 * cr - right0 * sr;
+
         cam.position = position;
         cam.forward = forward;
         cam.right = right;
@@ -92,14 +106,16 @@ struct CameraController {
             haveLastMouse = true;
         }
         const double dx = mx - lastMouseX, dy = my - lastMouseY;
-        if (dx * dx + dy * dy > 0.25) { // ignore sub-pixel jitter so resolution doesn't flicker while "still"
-            moved = true;
+        if (mouseLookEnabled) {
+            if (dx * dx + dy * dy > 0.25) { // ignore sub-pixel jitter so resolution doesn't flicker while "still"
+                moved = true;
+            }
+            const double sensitivity = 0.0025;
+            yaw += dx * sensitivity;
+            pitch -= dy * sensitivity;
+            const double pitchLimit = 1.5; // a bit under 90 degrees
+            pitch = std::clamp(pitch, -pitchLimit, pitchLimit);
         }
-        const double sensitivity = 0.0025;
-        yaw += dx * sensitivity;
-        pitch -= dy * sensitivity;
-        const double pitchLimit = 1.5; // a bit under 90 degrees
-        pitch = std::clamp(pitch, -pitchLimit, pitchLimit);
         lastMouseX = mx;
         lastMouseY = my;
 
@@ -147,7 +163,8 @@ int main() {
 
     std::printf(
         "[black_hole] controls:\n"
-        "  WASD / Space / Ctrl  move       mouse  look     Shift  move faster\n"
+        "  WASD / Space / Ctrl  move       Shift  move faster\n"
+        "  M     toggle mouse-look (off by default -- laggy at low fps; mouse is free to use normally while off)\n"
         "  [ ]   decrease/increase hole 0 spin      K  toggle disk(s)\n"
         "  O     toggle orbital motion (multi-hole scenes)\n"
         "  F12   save a screenshot (screenshot_NNN.ppm, this directory)\n"
@@ -157,7 +174,9 @@ int main() {
     constexpr int kInitHeight = 720;
 
     bh::GLWindow window(kInitWidth, kInitHeight, "black_hole - Kerr / multi-black-hole geodesic ray tracer");
-    glfwSetInputMode(window.nativeHandle(), GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+    // Cursor starts normal (visible, free) to match mouse-look starting off;
+    // toggled to GLFW_CURSOR_DISABLED (captured, FPS-style) when M is pressed.
+    glfwSetInputMode(window.nativeHandle(), GLFW_CURSOR, GLFW_CURSOR_NORMAL);
 
     // Buffers are sized to the window's framebuffer (the most pixels we'll
     // ever need), but a given frame may render fewer than that -- see the
@@ -238,6 +257,12 @@ int main() {
         for (int i = 0; i < scene.count; ++i) scene.holes[i].diskEnabled = false;
     }
     if (const char* v = std::getenv("BH_ORBITS")) orbitsEnabled = std::atoi(v) != 0;
+    if (const char* v = std::getenv("BH_MOUSE_LOOK")) {
+        controller.mouseLookEnabled = std::atoi(v) != 0;
+        glfwSetInputMode(window.nativeHandle(), GLFW_CURSOR,
+                          controller.mouseLookEnabled ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    }
+    if (const char* v = std::getenv("BH_ROLL")) controller.roll = std::atof(v);
 
     long frame = 0;
     long framesSinceFpsPrint = 0;
@@ -245,7 +270,7 @@ int main() {
     auto lastFrameTime = std::chrono::steady_clock::now();
 
     bool bracketLeftDown = false, bracketRightDown = false, diskKeyDown = false, orbitKeyDown = false;
-    bool screenshotKeyDown = false;
+    bool screenshotKeyDown = false, mouseKeyDown = false;
     int screenshotCount = 0;
 
     while (!window.shouldClose()) {
@@ -255,6 +280,16 @@ int main() {
         if (glfwGetKey(nativeWindow, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
             glfwSetWindowShouldClose(nativeWindow, GLFW_TRUE);
         }
+
+        const bool mouseKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_M) == GLFW_PRESS;
+        if (mouseKeyNow && !mouseKeyDown) {
+            controller.mouseLookEnabled = !controller.mouseLookEnabled;
+            glfwSetInputMode(nativeWindow, GLFW_CURSOR,
+                              controller.mouseLookEnabled ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+            controller.haveLastMouse = false; // avoid a jump from wherever the free cursor drifted to
+            std::printf("[black_hole] mouse-look %s\n", controller.mouseLookEnabled ? "on" : "off");
+        }
+        mouseKeyDown = mouseKeyNow;
 
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::chrono::duration<double>(now - lastFrameTime).count();
