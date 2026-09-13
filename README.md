@@ -33,7 +33,10 @@ covers Ada/RTX 40-series too if needed).
 
 Prints its control scheme on startup:
 
-- **WASD** / **Space** / **Ctrl** — move, **mouse** — look, **Shift** — move faster
+- **WASD** / **Space** / **Ctrl** — move, **Shift** — move faster
+- **M** — toggle mouse-look (off by default; at sub-1fps on this hardware,
+  FPS-style mouse-look accumulates a large jump between frames and feels
+  janky — the mouse is free to use normally outside the window while it's off)
 - **[** / **]** — decrease/increase hole 0's spin live (recomputes its ISCO)
 - **K** — toggle the accretion disk(s) on/off
 - **O** — toggle orbital motion (multi-hole scenes only)
@@ -65,16 +68,35 @@ camera control responsive on hardware far from real-time.
   when retuning `BH_DISK_TEMP`/`BH_DISK_OUTER`.
 - `BH_DYNAMIC_RES=0` — disable dynamic resolution scaling (always render at
   full resolution).
+- `BH_MOUSE_LOOK=1` — start with mouse-look on instead of off.
 
 ### Camera placement, for scripted/headless testing
 
 - `BH_CAM_X`, `BH_CAM_Y`, `BH_CAM_Z` — initial camera position.
 - `BH_CAM_YAW`, `BH_CAM_PITCH` — initial camera orientation (radians).
+- `BH_ROLL` — camera roll (radians; default `pi/2`, which is what makes the
+  disk wrap horizontally over the shadow instead of vertically — see
+  DESIGN.md section 17).
 
-Note the disk plane is world `z=0`; a camera looking down the `z` axis (the
-default) views it pole-on, not edge-on — for the classic inclined/edge-on
-accretion-disk look, place the camera off-axis (see DESIGN.md section 13's
-notes on getting this wrong the first time).
+Note the disk plane is world `z=0`; a camera looking down the `z` axis views
+it pole-on, not edge-on — the default camera position is already off-axis
+for the classic inclined look (see DESIGN.md section 13's notes on getting
+this wrong the first time, and section 17 for the roll fix).
+
+### Background stars
+
+The starfield (`src/render/star_catalog_data.cuh`) is generated from the
+real [HYG star database](https://github.com/astronexus/HYG-Database)
+(Hipparcos + Yale Bright Star + Gliese catalogs) via `tools/gen_stars.py`,
+filtered to naked-eye-visible stars (mag ≤ 6.0, ~5070 stars) with real
+positions and colors. **That data is CC BY-SA 4.0, not public domain** —
+`star_catalog_data.cuh`'s header comment carries the required attribution;
+keep it if the file is copied elsewhere, and check CC BY-SA terms before
+redistributing the project with this file included. Regenerate with:
+```sh
+curl -sL -o /tmp/hygdata.csv https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/CURRENT/hygdata_v41.csv
+python3 tools/gen_stars.py /tmp/hygdata.csv src/render/star_catalog_data.cuh
+```
 
 ### Headless / scripted testing
 

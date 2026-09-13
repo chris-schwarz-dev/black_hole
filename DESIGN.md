@@ -524,6 +524,46 @@ Result, visually confirmed: a real white-hot-near-the-shadow to
 orange-to-dark-red-at-the-outer-edge gradient, the classic accretion disk
 look, rather than the previous flat gray/silver ring.
 
+## 17. Real starfield (HYG catalog), disk wraps horizontally, mouse-look off by default
+
+Three fixes from one round of feedback:
+
+- **Real stars replace the procedural hash-noise starfield and the debug
+  grid lines** (the grid had done its job validating lensing back in Phase
+  1 and was just ugly by this point). `tools/gen_stars.py` downloads the
+  [HYG Database](https://github.com/astronexus/HYG-Database) (Hipparcos +
+  Yale Bright Star + Gliese catalogs combined) and filters it to
+  naked-eye-visible stars (mag <= 6.0, ~5070 stars), emitting
+  `src/render/star_catalog_data.cuh`: a `__device__` array of
+  `{theta, phi, mag, ci}` plus a uniform 1-degree grid index (`StarGridCell`
+  `{start, count}`) so the render kernel only checks a handful of candidate
+  stars per background pixel (3x3 neighborhood of grid cells) instead of
+  scanning the whole catalog. Each star's B-V color index converts to
+  Kelvin via Ballesteros' formula (`blackbody.cuh::bvToKelvin`) and feeds
+  into the *same* `blackbodyColor()` the accretion disk already uses --
+  real star colors, not a made-up palette, through code that was already
+  written and validated.
+  **License note**: the HYG Database is **CC BY-SA 4.0**, not public
+  domain -- it requires attribution and share-alike for this specific data
+  if redistributed. `star_catalog_data.cuh`'s header comment carries that
+  attribution; keep it if the file is copied elsewhere, and mind CC BY-SA
+  terms before redistributing the project with this file included.
+- **Disk now wraps horizontally instead of vertically** -- a camera-roll
+  fix, not a change to the disk or black hole. The disk's long,
+  un-foreshortened in-plane axis (world-Y at the default camera position)
+  was mapping straight to screen-up; most popular renders show the disk
+  wrapping left-right instead (Saturn's-rings-edge-on style). Added a roll
+  angle to `CameraController`, rotating the computed right/up vectors
+  around forward; `roll = pi/2` swaps which screen axis each disk axis maps
+  to. Confirmed: the disk's spin-axis alignment itself was never wrong --
+  it's exactly perpendicular to the spin axis by construction (the disk
+  lives in z=0, the spin axis is world-Z) and always was; only the
+  *camera's* orientation needed fixing.
+- **Mouse-look off by default** (`M` to toggle, `BH_MOUSE_LOOK=1` env var) --
+  at sub-1fps, FPS-style mouse-look accumulates a large cursor delta
+  between frames and felt janky. Cursor starts in normal/free mode to
+  match, switching to captured/FPS-style only once mouse-look is turned on.
+
 **A benchmarking mistake worth remembering**: partway through this work a
 suspected ~30x single-hole regression was chased for a while (compile-time
 kernel dispatch via `if constexpr`, scalar-unpacking hole data to avoid

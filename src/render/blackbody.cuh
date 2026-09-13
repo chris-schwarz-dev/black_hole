@@ -38,4 +38,14 @@ __device__ inline Vec3 blackbodyColor(Real kelvin) {
     return Vec3(red / 255.0, green / 255.0, blue / 255.0);
 }
 
+// B-V color index (the standard astronomical measure of a star's color,
+// available for essentially every cataloged star) to an effective
+// temperature in Kelvin, via Ballesteros' formula (Ballesteros 2012, "New
+// insights into black body radiation"). Lets real star catalog data (B-V,
+// no Kelvin given) feed directly into blackbodyColor() above -- the same
+// code path used for the accretion disk's temperature-to-color mapping.
+__device__ inline Real bvToKelvin(Real bv) {
+    return 4600.0 * (1.0 / (0.92 * bv + 1.7) + 1.0 / (0.92 * bv + 0.62));
+}
+
 } // namespace bh
