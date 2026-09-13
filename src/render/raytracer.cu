@@ -32,7 +32,8 @@ constexpr Real kRelTolerance = 1e-8; // error tolerance, scaled by distance from
 // was a real performance trap, not a hypothetical one.
 template <bool SingleHole>
 __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
-                                RenderCameraParams cam, Scene scene, PlanetSystem planets) {
+                                RenderCameraParams cam, Scene scene, PlanetSystem planets,
+                                PhysicsToggles toggles) {
     const int px = blockIdx.x * blockDim.x + threadIdx.x;
     const int py = blockIdx.y * blockDim.y + threadIdx.y;
     if (px >= width || py >= height) {
@@ -104,6 +105,18 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
     if (h < kMinStep) h = kMinStep;
     if (h > kMaxStep) h = kMaxStep;
 
+    // For the "light bending off" comparison mode: the initial spatial
+    // direction, fixed for the whole ray. In flat spacetime, a covariant
+    // spatial momentum component *is* the corresponding velocity component
+    // (mostly-plus eta has +1 on the spatial diagonal), so this is exactly
+    // "propagate as if spacetime were flat" -- the same approximation
+    // already used for the escaped-ray background direction below.
+    Real straightDirX = s.px, straightDirY = s.py, straightDirZ = s.pz;
+    const Real straightDirLen = sqrt(straightDirX * straightDirX + straightDirY * straightDirY + straightDirZ * straightDirZ);
+    if (straightDirLen > 1e-300) {
+        straightDirX /= straightDirLen; straightDirY /= straightDirLen; straightDirZ /= straightDirLen;
+    }
+
     bool captured = false;
     bool escaped = false;
     bool hitDisk = false;
@@ -131,14 +144,26 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
         if (minR >= kEscapeRadius) { escaped = true; break; }
 
         const GeodesicState prev = s;
-        const Real tol = kRelTolerance * (minR > 1.0 ? minR : 1.0);
-        s = adaptiveStep(s, h, tol, kMinStep, kMaxStep, [&](const GeodesicState& st) {
-            if constexpr (SingleHole) {
-                return singleHoleGeodesicRHS(st, h0x, h0y, h0z, h0mass, h0spin);
-            } else {
-                return multiHoleGeodesicRHS(st, scene);
-            }
-        });
+        if (toggles.bendLight) {
+            const Real tol = kRelTolerance * (minR > 1.0 ? minR : 1.0);
+            s = adaptiveStep(s, h, tol, kMinStep, kMaxStep, [&](const GeodesicState& st) {
+                if constexpr (SingleHole) {
+                    return singleHoleGeodesicRHS(st, h0x, h0y, h0z, h0mass, h0spin);
+                } else {
+                    return multiHoleGeodesicRHS(st, scene);
+                }
+            });
+        } else {
+            // Straight line: the horizon/disk are still geometrically
+            // present (so there's still a shadow silhouette and a disk to
+            // hit), but nothing bends -- no photon ring, no background
+            // distortion, a plain circular silhouette instead of the
+            // lensed shadow. p_t,p_x,p_y,p_z stay constant (no force).
+            s.x += straightDirX * h;
+            s.y += straightDirY * h;
+            s.z += straightDirZ * h;
+            s.t += h;
+        }
 
         // Planet hit: closest approach of this step's segment [prev,s] to
         // each alive planet's current center. Checked before the disk so a
@@ -220,7 +245,7 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
                         const Real pxc = prev.px + tFrac * (s.px - prev.px);
                         const Real pyc = prev.py + tFrac * (s.py - prev.py);
                         const Real pzc = prev.pz + tFrac * (s.pz - prev.pz);
-                        diskColor = shadeDisk(lx, ly, rc, h0.params, h0.disk, ptc, pxc, pyc, pzc);
+                        diskColor = shadeDisk(lx, ly, rc, h0.params, h0.disk, toggles, ptc, pxc, pyc, pzc);
                         hitDisk = true;
                     }
                 }
@@ -235,7 +260,7 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
                         const Real pxc = prev.px + tFrac * (s.px - prev.px);
                         const Real pyc = prev.py + tFrac * (s.py - prev.py);
                         const Real pzc = prev.pz + tFrac * (s.pz - prev.pz);
-                        diskColor = shadeDisk(lx, ly, rc, hole.params, hole.disk, ptc, pxc, pyc, pzc);
+                        diskColor = shadeDisk(lx, ly, rc, hole.params, hole.disk, toggles, ptc, pxc, pyc, pzc);
                         hitDisk = true;
                         break;
                     }
@@ -299,13 +324,13 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
 
 void renderFrame(unsigned char* d_rgba, int width, int height,
                   const RenderCameraParams& cam, const Scene& scene, const PlanetSystem& planets,
-                  cudaStream_t stream) {
+                  const PhysicsToggles& toggles, cudaStream_t stream) {
     const dim3 block(16, 16);
     const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
     if (scene.count <= 1) {
-        raytraceKernel<true><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene, planets);
+        raytraceKernel<true><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene, planets, toggles);
     } else {
-        raytraceKernel<false><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene, planets);
+        raytraceKernel<false><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene, planets, toggles);
     }
 }
 

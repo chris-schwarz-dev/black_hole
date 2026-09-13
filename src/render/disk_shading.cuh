@@ -8,18 +8,36 @@
 #include "metric/kerr_schild.hpp"
 #include "render/blackbody.cuh"
 #include "scene/disk.hpp"
+#include "scene/physics_toggles.hpp"
 
 namespace bh {
 
-// Redshift/Doppler factor g = -(p_mu u_disk^mu) for a photon with covariant
-// momentum (pt,px,py,pz) crossing the equatorial disk at (x,y,0), where the
-// disk material is on a prograde circular orbit. g_tt, g_tphi, g_phiphi come
-// from tensor-transforming our Cartesian covariant metric using
-// d/dphi = (-y, x, 0) at fixed r (equatorial circle x^2+y^2 = r^2+a^2);
-// see docs/kerr_schild_derivatives.md for the x,y <-> r,phi relations this
+struct RedshiftParts {
+    Real grav;     // pure positional/gravitational part
+    Real doppler;  // pure kinematic part, from the disk material's orbital motion
+};
+
+// Combined redshift/Doppler factor for a photon with covariant momentum
+// (pt,px,py,pz) crossing the equatorial disk at (x,y,0), where the disk
+// material is on a prograde circular orbit, decomposed as g_total =
+// g_grav * g_doppler so the two effects can be toggled independently
+// (PhysicsToggles). g_tt, g_tphi, g_phiphi come from tensor-transforming
+// our Cartesian covariant metric using d/dphi = (-y, x, 0) at fixed r
+// (equatorial circle x^2+y^2 = r^2+a^2); see
+// docs/kerr_schild_derivatives.md for the x,y <-> r,phi relations this
 // leans on.
-__device__ inline Real diskRedshiftFactor(Real x, Real y, Real r, const BlackHoleParams& bh,
-                                           Real pt, Real px, Real py, Real pz) {
+//
+// The split: insert a *static* observer (zero orbital velocity, same
+// construction as the camera tetrad's e0 in scene/camera.hpp) at the same
+// point as the disk material. g_total = (p.u_static)/(p.u_camera) *
+// (p.u_disk)/(p.u_static) -- the first factor is the redshift a static
+// observer at that radius would see (pure gravitational/positional), the
+// second is the extra shift from the disk's orbital motion relative to
+// that same static observer (pure kinematic/Doppler). Since our initial
+// photon momentum satisfies p.u_camera = -1 exactly (tetrad orthonormality,
+// see scene/camera.hpp), g_grav reduces to -(p.u_static) directly.
+__device__ inline RedshiftParts diskRedshiftFactor(Real x, Real y, Real r, const BlackHoleParams& bh,
+                                                     Real pt, Real px, Real py, Real pz) {
     const Metric4 g = covariantMetric(x, y, 0.0, bh);
     const Real gPhiPhi = g.xx * y * y - 2.0 * g.xy * x * y + g.yy * x * x;
     const Real gTPhi = -g.tx * y + g.ty * x;
@@ -27,13 +45,18 @@ __device__ inline Real diskRedshiftFactor(Real x, Real y, Real r, const BlackHol
 
     const Real omega = circularOrbitOmega(r, bh);
     const Real denom = -(gTT + 2.0 * omega * gTPhi + omega * omega * gPhiPhi);
-    if (denom <= 0.0) {
-        return 0.0; // no timelike circular orbit here -- shouldn't happen outside the ISCO
+    if (denom <= 0.0 || gTT >= 0.0) {
+        return {0.0, 0.0}; // no timelike circular/static observer here -- shouldn't happen outside the ISCO
     }
     const Real uT = 1.0 / sqrt(denom);
     const Real uPhi = omega * uT;
     // u^x = -y*uPhi, u^y = x*uPhi, u^z = 0.
-    return -(pt * uT + px * (-y * uPhi) + py * (x * uPhi));
+    const Real gTotal = -(pt * uT + px * (-y * uPhi) + py * (x * uPhi));
+
+    const Real uStaticT = 1.0 / sqrt(-gTT); // static observer: zero spatial velocity
+    const Real gGrav = -(pt * uStaticT);
+    const Real gDoppler = gGrav != 0.0 ? gTotal / gGrav : 0.0;
+    return {gGrav, gDoppler};
 }
 
 // Shakura-Sunyaev-ish flux shape: zero at the ISCO (nothing stable orbits
@@ -61,8 +84,9 @@ __device__ inline Real diskFluxShape(Real r, Real rIsco) {
 // the apparent brightness -- relativistic beaming, the classic
 // brighter-and-bluer-approaching / dimmer-and-redder-receding disk look.
 __device__ inline Vec3 shadeDisk(Real x, Real y, Real r, const BlackHoleParams& bh, const DiskParams& disk,
-                                  Real pt, Real px, Real py, Real pz) {
-    const Real gFactor = diskRedshiftFactor(x, y, r, bh, pt, px, py, pz);
+                                  const PhysicsToggles& toggles, Real pt, Real px, Real py, Real pz) {
+    const RedshiftParts parts = diskRedshiftFactor(x, y, r, bh, pt, px, py, pz);
+    const Real gFactor = (toggles.gravRedshift ? parts.grav : 1.0) * (toggles.dopplerRedshift ? parts.doppler : 1.0);
     const Real flux = diskFluxShape(r, disk.innerRadius);
     // Color uses colorFalloffPower (see scene/disk.hpp), not the physical
     // 0.25 -- brightness below still uses the raw flux, so this only

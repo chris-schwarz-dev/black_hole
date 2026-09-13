@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include "metric/kerr_schild.hpp"
+#include "scene/physics_toggles.hpp"
 #include "scene/planet.hpp"
 #include "scene/scene.hpp"
 
@@ -24,6 +25,6 @@ struct RenderCameraParams {
 
 void renderFrame(unsigned char* d_rgba, int width, int height,
                   const RenderCameraParams& cam, const Scene& scene, const PlanetSystem& planets,
-                  cudaStream_t stream);
+                  const PhysicsToggles& toggles, cudaStream_t stream);
 
 } // namespace bh

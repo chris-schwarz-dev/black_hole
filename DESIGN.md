@@ -586,6 +586,77 @@ Three fixes from one round of feedback:
   silently lost, however slow rendering gets. `BH_FOV_DEGREES` env var
   added alongside for scripted testing at a given zoom level.
 
+## 19. Physics toggles and a scripted cinematic flythrough
+
+**Independent physics toggles** (keys `1`/`2`/`3`, env vars
+`BH_BEND_LIGHT`/`BH_GRAV_REDSHIFT`/`BH_DOPPLER_REDSHIFT`; `scene/physics_toggles.hpp`):
+- **Light bending**: off makes null geodesics travel in straight lines
+  instead of integrating the curved path -- the horizon/disk geometry is
+  still there (so there's still a shadow silhouette and a disk to hit),
+  it's just undistorted: a plain circle, no photon ring, no background
+  warping. Implemented as a second position-update mode in the same
+  marching loop (straight-line propagation using the ray's fixed initial
+  spatial direction, since a covariant spatial momentum component *is* the
+  corresponding flat-space velocity component), so it shares the same
+  horizon/disk/planet-hit checks as the bent-light path rather than being a
+  separate renderer. Visually confirmed: a plain undistorted circular
+  shadow silhouette against straight, undistorted stars.
+- **Gravitational vs. Doppler redshift**: the disk's combined redshift
+  factor `g_total = g_grav * g_doppler` is now decomposed explicitly
+  (`disk_shading.cuh::RedshiftParts`) by inserting a *static* observer (zero
+  orbital velocity, same construction as the camera tetrad's `e0`) at the
+  disk material's position: `g_grav` is the redshift that static observer
+  would see (pure gravitational/positional), `g_doppler` is the extra shift
+  from the disk's orbital motion relative to that same static observer
+  (pure kinematic). Both factors also drive relativistic beaming (the `g^4`
+  intensity term uses whichever are enabled) since beaming and redshift are
+  the same effect showing up in brightness vs. color. Visually confirmed:
+  turning Doppler off removes the approaching/receding brightness asymmetry
+  entirely, leaving a radially-symmetric (purely gravitationally-dimmed)
+  disk.
+
+**Scripted cinematic flythrough** (`BH_CINEMATIC_DIR=<output dir>`;
+`scene/cinematic_path.hpp`): renders a fixed camera path -- wide
+establishing shot showing the whole disk, one full orbit around the hole at
+that distance, then a smoothstep-eased zoom into a close approach -- to a
+PPM sequence at a fixed *virtual* frame rate, independent of how long each
+frame actually takes to compute. This is how a renderer this far from
+real-time (sections 12-13) gets a smooth *result*: not by making playback
+fast, but by decoupling "smooth" (the output video's frame rate) from
+"fast" (how long rendering took), the same way any offline-rendered CG
+shot works. `tools/`-adjacent by design: no ffmpeg call is made
+automatically (not available in this dev environment); the tool prints the
+exact `ffmpeg` command to assemble the sequence afterward.
+
+The path deliberately does **not** reuse `CameraController`'s yaw/pitch/up
+convention: a full 360-degree orbit around the disk plane necessarily
+passes through points where world-Y (the interactive camera's up
+reference) is nearly parallel to the view direction -- exactly the
+degenerate case a cross-product camera basis can't handle, and is why the
+interactive camera needed an explicit roll (section 17/18) rather than
+just using this same trick. Using the disk's own normal (world-Z) as the up
+reference instead sidesteps the degeneracy entirely for any orbit that
+stays close to the disk plane, and as a bonus makes the disk read as
+horizontal throughout the whole orbit with no roll correction needed.
+
+Verified end-to-end with a short, low-resolution test sequence (12 frames,
+320x180, 2s orbit + 1s zoom): frame 0 is a wide establishing shot, mid-orbit
+frames show the same disk shape (correct -- Kerr is axisymmetric, so an
+orbit at constant inclination and distance is a symmetry of the spacetime;
+only the background stars behind the disk visibly shift) against a
+different star background, and the final frame is a dramatic close-in shot
+with clear wraparound lensing. A full-resolution, full-length render would
+take considerably longer on this hardware (see the fps numbers throughout
+this doc) but the mechanism itself is confirmed correct.
+
+**Idea for a future version, not implemented**: since Kerr is exactly
+axisymmetric, an orbit that only varies azimuth at fixed inclination can
+never show the shadow's shape itself changing (its D-shaped asymmetry for
+a spinning hole always looks the same relative to the current viewpoint).
+Varying *inclination* over the path instead (e.g. sweeping from near
+pole-on to near edge-on) would visibly show the shadow going from circular
+to D-shaped, which a pure-azimuth orbit cannot.
+
 **A benchmarking mistake worth remembering**: partway through this work a
 suspected ~30x single-hole regression was chased for a while (compile-time
 kernel dispatch via `if constexpr`, scalar-unpacking hole data to avoid

@@ -8,6 +8,8 @@
 #include "metric/kerr_schild.hpp"
 #include "render/raytracer.cuh"
 #include "scene/camera.hpp"
+#include "scene/cinematic_path.hpp"
+#include "scene/physics_toggles.hpp"
 #include "scene/planet.hpp"
 #include "scene/scene.hpp"
 #include "scene/scene_setup.hpp"
@@ -155,6 +157,7 @@ struct InputEvents {
     double scrollDelta = 0.0;
     bool spinDown = false, spinUp = false, diskToggle = false, orbitToggle = false;
     bool mouseToggle = false, screenshot = false;
+    bool bendLightToggle = false, gravRedshiftToggle = false, dopplerRedshiftToggle = false;
 };
 
 void scrollCallback(GLFWwindow* w, double /*xoffset*/, double yoffset) {
@@ -178,8 +181,79 @@ void keyCallback(GLFWwindow* w, int key, int /*scancode*/, int action, int /*mod
         case GLFW_KEY_O: events->orbitToggle = true; break;
         case GLFW_KEY_M: events->mouseToggle = true; break;
         case GLFW_KEY_F12: events->screenshot = true; break;
+        case GLFW_KEY_1: events->bendLightToggle = true; break;
+        case GLFW_KEY_2: events->gravRedshiftToggle = true; break;
+        case GLFW_KEY_3: events->dopplerRedshiftToggle = true; break;
         default: break;
     }
+}
+
+// Renders a CinematicPath to a sequence of PPM files, at whatever speed
+// each frame takes -- there's no live playback involved, so this isn't
+// limited by interactive frame rate the way the windowed mode is. See
+// scene/cinematic_path.hpp and DESIGN.md section 19.
+void runCinematicSequence(const char* outputDir, const bh::Scene& scene, const bh::PlanetSystem& planets,
+                           const bh::PhysicsToggles& toggles, int width, int height, double fps,
+                           double orbitSecondsOverride, double zoomSecondsOverride, double fovRadians) {
+    bh::CinematicPath path = bh::CinematicPath::forScene(scene, fovRadians);
+    if (orbitSecondsOverride > 0.0) path.orbitSeconds = orbitSecondsOverride;
+    if (zoomSecondsOverride > 0.0) path.zoomSeconds = zoomSecondsOverride;
+
+    char mkdirCmd[600];
+    std::snprintf(mkdirCmd, sizeof(mkdirCmd), "mkdir -p '%s'", outputDir);
+    if (std::system(mkdirCmd) != 0) {
+        std::fprintf(stderr, "[black_hole] couldn't create/access %s -- check the path and permissions\n", outputDir);
+        std::exit(EXIT_FAILURE);
+    }
+
+    unsigned char* d_rgba = nullptr;
+    unsigned char* h_rgba = nullptr;
+    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+    checkCuda(cudaMalloc(&d_rgba, bytes), "cudaMalloc (cinematic)");
+    checkCuda(cudaMallocHost(&h_rgba, bytes), "cudaMallocHost (cinematic)");
+
+    const int totalFrames = static_cast<int>(std::ceil(path.totalSeconds() * fps));
+    std::printf("[black_hole] cinematic mode: %d frames at %dx%d, %.1fs total (%.1fs orbit + %.1fs zoom)\n",
+                totalFrames, width, height, path.totalSeconds(), path.orbitSeconds, path.zoomSeconds);
+
+    const auto startTime = std::chrono::steady_clock::now();
+    for (int i = 0; i < totalFrames; ++i) {
+        const double t = i / fps;
+        bh::Camera camera;
+        camera.verticalFovRadians = fovRadians;
+        path.evaluate(t, camera);
+
+        const bh::CameraTetrad tetrad = bh::computeStaticTetrad(camera, scene);
+        bh::RenderCameraParams renderCam{};
+        renderCam.camX = camera.position.x; renderCam.camY = camera.position.y; renderCam.camZ = camera.position.z;
+        renderCam.e0t = tetrad.e0t; renderCam.e0x = tetrad.e0x; renderCam.e0y = tetrad.e0y; renderCam.e0z = tetrad.e0z;
+        renderCam.e1t = tetrad.e1t; renderCam.e1x = tetrad.e1x; renderCam.e1y = tetrad.e1y; renderCam.e1z = tetrad.e1z;
+        renderCam.e2t = tetrad.e2t; renderCam.e2x = tetrad.e2x; renderCam.e2y = tetrad.e2y; renderCam.e2z = tetrad.e2z;
+        renderCam.e3t = tetrad.e3t; renderCam.e3x = tetrad.e3x; renderCam.e3y = tetrad.e3y; renderCam.e3z = tetrad.e3z;
+        renderCam.tanHalfFov = std::tan(fovRadians * 0.5);
+        renderCam.aspect = static_cast<double>(width) / static_cast<double>(height);
+
+        bh::renderFrame(d_rgba, width, height, renderCam, scene, planets, toggles, /*stream=*/0);
+        checkCuda(cudaMemcpy(h_rgba, d_rgba, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H (cinematic)");
+
+        char framePath[600];
+        std::snprintf(framePath, sizeof(framePath), "%s/frame_%05d.ppm", outputDir, i);
+        dumpFramePpm(framePath, h_rgba, width, height);
+
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - startTime).count();
+        const double etaSeconds = (elapsed / (i + 1)) * (totalFrames - i - 1);
+        std::printf("[black_hole] cinematic frame %d/%d (%.1fs elapsed, ~%.0fs remaining)\n",
+                    i + 1, totalFrames, elapsed, etaSeconds);
+    }
+
+    checkCuda(cudaFree(d_rgba), "cudaFree (cinematic)");
+    checkCuda(cudaFreeHost(h_rgba), "cudaFreeHost (cinematic)");
+
+    std::printf("[black_hole] cinematic sequence done: %d frames written to %s\n", totalFrames, outputDir);
+    std::printf("[black_hole] assemble into a video with:\n"
+                "  ffmpeg -framerate %.3f -i %s/frame_%%05d.ppm -c:v libx264 -pix_fmt yuv420p %s/cinematic.mp4\n",
+                fps, outputDir, outputDir);
 }
 
 } // namespace
@@ -206,6 +280,8 @@ int main() {
         "  M     toggle mouse-look (off by default -- laggy at low fps; mouse is free to use normally while off)\n"
         "  [ ]   decrease/increase hole 0 spin      K  toggle disk(s)\n"
         "  O     toggle orbital motion (multi-hole scenes)\n"
+        "  1     toggle light bending (geodesic vs. straight-line rays)\n"
+        "  2     toggle gravitational redshift      3  toggle Doppler redshift/beaming\n"
         "  F12   save a screenshot (screenshot_NNN.ppm, this directory)\n"
         "  Esc   quit\n");
 
@@ -309,6 +385,29 @@ int main() {
     }
     if (const char* v = std::getenv("BH_ROLL")) controller.roll = std::atof(v);
 
+    bh::PhysicsToggles toggles;
+    if (const char* v = std::getenv("BH_BEND_LIGHT")) toggles.bendLight = std::atoi(v) != 0;
+    if (const char* v = std::getenv("BH_GRAV_REDSHIFT")) toggles.gravRedshift = std::atoi(v) != 0;
+    if (const char* v = std::getenv("BH_DOPPLER_REDSHIFT")) toggles.dopplerRedshift = std::atoi(v) != 0;
+
+    // Cinematic mode: render a scripted flythrough to a PPM sequence instead
+    // of opening the interactive loop at all -- see scene/cinematic_path.hpp
+    // and DESIGN.md section 19 for why a scripted, offline-rendered path is
+    // how this renderer gets a *smooth* result, given real-time playback
+    // isn't realistic on hardware this far from the eventual target.
+    if (const char* dir = std::getenv("BH_CINEMATIC_DIR")) {
+        const int cinWidth = std::getenv("BH_CINEMATIC_WIDTH") ? std::atoi(std::getenv("BH_CINEMATIC_WIDTH")) : 960;
+        const int cinHeight = std::getenv("BH_CINEMATIC_HEIGHT") ? std::atoi(std::getenv("BH_CINEMATIC_HEIGHT")) : 540;
+        const double cinFps = std::getenv("BH_CINEMATIC_FPS") ? std::atof(std::getenv("BH_CINEMATIC_FPS")) : 24.0;
+        const double cinOrbit = std::getenv("BH_CINEMATIC_ORBIT_SECONDS") ? std::atof(std::getenv("BH_CINEMATIC_ORBIT_SECONDS")) : 0.0;
+        const double cinZoom = std::getenv("BH_CINEMATIC_ZOOM_SECONDS") ? std::atof(std::getenv("BH_CINEMATIC_ZOOM_SECONDS")) : 0.0;
+        const double cinFov = std::getenv("BH_FOV_DEGREES")
+                                   ? std::atof(std::getenv("BH_FOV_DEGREES")) * 3.14159265358979323846 / 180.0
+                                   : 0.8727;
+        runCinematicSequence(dir, scene, planets, toggles, cinWidth, cinHeight, cinFps, cinOrbit, cinZoom, cinFov);
+        return 0;
+    }
+
     long frame = 0;
     long framesSinceFpsPrint = 0;
     auto lastFpsPrint = std::chrono::steady_clock::now();
@@ -377,6 +476,22 @@ int main() {
         }
         inputEvents.orbitToggle = false;
 
+        if (inputEvents.bendLightToggle) {
+            toggles.bendLight = !toggles.bendLight;
+            std::printf("[black_hole] light bending %s\n", toggles.bendLight ? "on" : "off");
+        }
+        inputEvents.bendLightToggle = false;
+        if (inputEvents.gravRedshiftToggle) {
+            toggles.gravRedshift = !toggles.gravRedshift;
+            std::printf("[black_hole] gravitational redshift %s\n", toggles.gravRedshift ? "on" : "off");
+        }
+        inputEvents.gravRedshiftToggle = false;
+        if (inputEvents.dopplerRedshiftToggle) {
+            toggles.dopplerRedshift = !toggles.dopplerRedshift;
+            std::printf("[black_hole] Doppler redshift/beaming %s\n", toggles.dopplerRedshift ? "on" : "off");
+        }
+        inputEvents.dopplerRedshiftToggle = false;
+
         const bool takeScreenshot = inputEvents.screenshot;
         inputEvents.screenshot = false;
 
@@ -421,7 +536,7 @@ int main() {
         // this way rounding from the int cast never introduces a stretch.
         renderCam.aspect = static_cast<double>(bufWidth) / static_cast<double>(bufHeight);
 
-        bh::renderFrame(d_rgba, renderWidth, renderHeight, renderCam, scene, planets, /*stream=*/0);
+        bh::renderFrame(d_rgba, renderWidth, renderHeight, renderCam, scene, planets, toggles, /*stream=*/0);
         const size_t bytes = static_cast<size_t>(renderWidth) * static_cast<size_t>(renderHeight) * 4;
         checkCuda(cudaMemcpy(h_rgba, d_rgba, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
 
