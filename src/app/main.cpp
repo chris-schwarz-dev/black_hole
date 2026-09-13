@@ -143,6 +143,45 @@ struct CameraController {
     }
 };
 
+// Toggle keys and scroll (zoom) are handled via GLFW callbacks, not by
+// polling glfwGetKey() once per rendered frame like WASD movement is.
+// Polling only sees the key state *at the moment a frame happens to run*;
+// at the sub-1fps this renderer can hit (see DESIGN.md sections 12-13), a
+// full press-and-release can easily happen entirely between two polls and
+// never be observed at all -- not just "laggy", genuinely dropped.
+// Callbacks queue every actual press event regardless of frame rate, so
+// none of them get lost.
+struct InputEvents {
+    double scrollDelta = 0.0;
+    bool spinDown = false, spinUp = false, diskToggle = false, orbitToggle = false;
+    bool mouseToggle = false, screenshot = false;
+};
+
+void scrollCallback(GLFWwindow* w, double /*xoffset*/, double yoffset) {
+    if (auto* events = static_cast<InputEvents*>(glfwGetWindowUserPointer(w))) {
+        events->scrollDelta += yoffset;
+    }
+}
+
+void keyCallback(GLFWwindow* w, int key, int /*scancode*/, int action, int /*mods*/) {
+    if (action != GLFW_PRESS) return;
+    if (key == GLFW_KEY_ESCAPE) {
+        glfwSetWindowShouldClose(w, GLFW_TRUE); // one-shot and idempotent -- fine to handle right here
+        return;
+    }
+    auto* events = static_cast<InputEvents*>(glfwGetWindowUserPointer(w));
+    if (!events) return;
+    switch (key) {
+        case GLFW_KEY_LEFT_BRACKET: events->spinDown = true; break;
+        case GLFW_KEY_RIGHT_BRACKET: events->spinUp = true; break;
+        case GLFW_KEY_K: events->diskToggle = true; break;
+        case GLFW_KEY_O: events->orbitToggle = true; break;
+        case GLFW_KEY_M: events->mouseToggle = true; break;
+        case GLFW_KEY_F12: events->screenshot = true; break;
+        default: break;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -163,7 +202,7 @@ int main() {
 
     std::printf(
         "[black_hole] controls:\n"
-        "  WASD / Space / Ctrl  move       Shift  move faster\n"
+        "  WASD / Space / Ctrl  move       Shift  move faster       scroll  zoom (field of view)\n"
         "  M     toggle mouse-look (off by default -- laggy at low fps; mouse is free to use normally while off)\n"
         "  [ ]   decrease/increase hole 0 spin      K  toggle disk(s)\n"
         "  O     toggle orbital motion (multi-hole scenes)\n"
@@ -177,6 +216,11 @@ int main() {
     // Cursor starts normal (visible, free) to match mouse-look starting off;
     // toggled to GLFW_CURSOR_DISABLED (captured, FPS-style) when M is pressed.
     glfwSetInputMode(window.nativeHandle(), GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+
+    InputEvents inputEvents;
+    glfwSetWindowUserPointer(window.nativeHandle(), &inputEvents);
+    glfwSetKeyCallback(window.nativeHandle(), keyCallback);
+    glfwSetScrollCallback(window.nativeHandle(), scrollCallback);
 
     // Buffers are sized to the window's framebuffer (the most pixels we'll
     // ever need), but a given frame may render fewer than that -- see the
@@ -249,6 +293,7 @@ int main() {
     if (const char* v = std::getenv("BH_CAM_Z")) controller.position.z = std::atof(v);
     if (const char* v = std::getenv("BH_CAM_YAW")) controller.yaw = std::atof(v);
     if (const char* v = std::getenv("BH_CAM_PITCH")) controller.pitch = std::atof(v);
+    if (const char* v = std::getenv("BH_FOV_DEGREES")) camera.verticalFovRadians = std::atof(v) * 3.14159265358979323846 / 180.0;
     if (const char* v = std::getenv("BH_DISK_OUTER")) scene.holes[0].disk.outerRadius = std::atof(v);
     if (const char* v = std::getenv("BH_DISK_TEMP")) scene.holes[0].disk.peakTemperatureK = std::atof(v);
     if (const char* v = std::getenv("BH_DISK_BRIGHTNESS")) scene.holes[0].disk.brightnessScale = std::atof(v);
@@ -269,27 +314,21 @@ int main() {
     auto lastFpsPrint = std::chrono::steady_clock::now();
     auto lastFrameTime = std::chrono::steady_clock::now();
 
-    bool bracketLeftDown = false, bracketRightDown = false, diskKeyDown = false, orbitKeyDown = false;
-    bool screenshotKeyDown = false, mouseKeyDown = false;
     int screenshotCount = 0;
 
     while (!window.shouldClose()) {
         window.pollEvents();
 
         GLFWwindow* nativeWindow = window.nativeHandle();
-        if (glfwGetKey(nativeWindow, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
-            glfwSetWindowShouldClose(nativeWindow, GLFW_TRUE);
-        }
 
-        const bool mouseKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_M) == GLFW_PRESS;
-        if (mouseKeyNow && !mouseKeyDown) {
+        if (inputEvents.mouseToggle) {
             controller.mouseLookEnabled = !controller.mouseLookEnabled;
             glfwSetInputMode(nativeWindow, GLFW_CURSOR,
                               controller.mouseLookEnabled ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
             controller.haveLastMouse = false; // avoid a jump from wherever the free cursor drifted to
             std::printf("[black_hole] mouse-look %s\n", controller.mouseLookEnabled ? "on" : "off");
         }
-        mouseKeyDown = mouseKeyNow;
+        inputEvents.mouseToggle = false;
 
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::chrono::duration<double>(now - lastFrameTime).count();
@@ -298,42 +337,48 @@ int main() {
         controller.applyTo(camera);
         renderScale = (dynamicResEnabled && cameraMoved) ? kMovingRenderScale : 1.0;
 
-        // Live spin adjustment on hole 0 (edge-triggered so holding the key doesn't spam the console).
-        const bool leftNow = glfwGetKey(nativeWindow, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS;
-        const bool rightNow = glfwGetKey(nativeWindow, GLFW_KEY_RIGHT_BRACKET) == GLFW_PRESS;
-        if (leftNow && !bracketLeftDown) {
+        // Scroll wheel = zoom, implemented as a field-of-view change (a
+        // "lens zoom", not a dolly -- WASD already moves the camera itself).
+        // A narrower FOV from the same spot also happens to be the easiest
+        // way to see more of the disk's cooler, redder outer regions without
+        // flying anywhere -- see the color/framing discussion in DESIGN.md
+        // section 16 for why the default framing favors the hot inner disk.
+        if (inputEvents.scrollDelta != 0.0) {
+            camera.verticalFovRadians *= std::pow(0.9, inputEvents.scrollDelta);
+            camera.verticalFovRadians = std::clamp(camera.verticalFovRadians, 0.05, 2.5);
+            inputEvents.scrollDelta = 0.0;
+        }
+
+        // Live spin adjustment on hole 0.
+        if (inputEvents.spinDown) {
             auto& p = scene.holes[0].params;
             p.spin = std::max(0.0, p.spin - 0.1 * p.mass);
             bh::applyIscoDefault(scene.holes[0].disk, p);
             std::printf("[black_hole] hole 0 spin a = %.2f M (ISCO = %.2f M)\n", p.spin, scene.holes[0].disk.innerRadius);
         }
-        if (rightNow && !bracketRightDown) {
+        if (inputEvents.spinUp) {
             auto& p = scene.holes[0].params;
             p.spin = std::min(0.999 * p.mass, p.spin + 0.1 * p.mass);
             bh::applyIscoDefault(scene.holes[0].disk, p);
             std::printf("[black_hole] hole 0 spin a = %.2f M (ISCO = %.2f M)\n", p.spin, scene.holes[0].disk.innerRadius);
         }
-        bracketLeftDown = leftNow;
-        bracketRightDown = rightNow;
+        inputEvents.spinDown = inputEvents.spinUp = false;
 
-        const bool diskKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_K) == GLFW_PRESS;
-        if (diskKeyNow && !diskKeyDown) {
+        if (inputEvents.diskToggle) {
             const bool nowOn = !scene.holes[0].diskEnabled;
             for (int i = 0; i < scene.count; ++i) scene.holes[i].diskEnabled = nowOn;
             std::printf("[black_hole] disk(s) %s\n", nowOn ? "on" : "off");
         }
-        diskKeyDown = diskKeyNow;
+        inputEvents.diskToggle = false;
 
-        const bool orbitKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_O) == GLFW_PRESS;
-        if (orbitKeyNow && !orbitKeyDown && scene.count > 1) {
+        if (inputEvents.orbitToggle && scene.count > 1) {
             orbitsEnabled = !orbitsEnabled;
             std::printf("[black_hole] orbital motion %s\n", orbitsEnabled ? "on" : "off");
         }
-        orbitKeyDown = orbitKeyNow;
+        inputEvents.orbitToggle = false;
 
-        const bool screenshotKeyNow = glfwGetKey(nativeWindow, GLFW_KEY_F12) == GLFW_PRESS;
-        const bool takeScreenshot = screenshotKeyNow && !screenshotKeyDown;
-        screenshotKeyDown = screenshotKeyNow;
+        const bool takeScreenshot = inputEvents.screenshot;
+        inputEvents.screenshot = false;
 
         // Clamp rather than skip: on slow hardware (this dev machine
         // included -- see DESIGN.md section 12/13) a single frame can

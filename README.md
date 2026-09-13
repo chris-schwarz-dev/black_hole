@@ -33,7 +33,7 @@ covers Ada/RTX 40-series too if needed).
 
 Prints its control scheme on startup:
 
-- **WASD** / **Space** / **Ctrl** — move, **Shift** — move faster
+- **WASD** / **Space** / **Ctrl** — move, **Shift** — move faster, **scroll wheel** — zoom (field of view)
 - **M** — toggle mouse-look (off by default; at sub-1fps on this hardware,
   FPS-style mouse-look accumulates a large jump between frames and feels
   janky — the mouse is free to use normally outside the window while it's off)
@@ -74,6 +74,8 @@ camera control responsive on hardware far from real-time.
 
 - `BH_CAM_X`, `BH_CAM_Y`, `BH_CAM_Z` — initial camera position.
 - `BH_CAM_YAW`, `BH_CAM_PITCH` — initial camera orientation (radians).
+- `BH_FOV_DEGREES` — initial vertical field of view (default ~50; wider
+  shows more of the disk's color gradient — see DESIGN.md section 18).
 - `BH_ROLL` — camera roll (radians; default `pi/2`, which is what makes the
   disk wrap horizontally over the shadow instead of vertically — see
   DESIGN.md section 17).

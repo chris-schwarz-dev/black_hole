@@ -564,6 +564,28 @@ Three fixes from one round of feedback:
   between frames and felt janky. Cursor starts in normal/free mode to
   match, switching to captured/FPS-style only once mouse-look is turned on.
 
+## 18. Scroll-wheel zoom, event-based input, disk-color framing explained
+
+- **Scroll wheel now zooms** (`camera.verticalFovRadians`, a lens-style FOV
+  zoom, not a dolly -- WASD already moves the camera itself). Also
+  incidentally the easiest way to see more of the disk's color gradient
+  without flying anywhere: a wider FOV from the same spot captures more of
+  the disk's angular extent, including its cooler, redder outer regions.
+  Confirmed by rendering the default scene at 50 deg vs 95 deg vertical FOV
+  from the same camera position -- the narrow FOV mostly shows the hot
+  (near-white) inner disk, the wide FOV clearly shows the full
+  white-to-orange-to-dark-red gradient. The default framing isn't wrong,
+  it's just tighter than the full gradient needs.
+- **All toggle keys (spin, disk, orbit, mouse-look, screenshot, Escape)
+  switched from polling to GLFW key-callback events.** Polling
+  (`glfwGetKey()` once per rendered frame) only sees whatever the key state
+  happens to be *at the moment a frame runs*; at the sub-1fps this renderer
+  can hit, a full press-and-release can land entirely between two polls and
+  never be observed -- not lag, an outright dropped input. Callbacks queue
+  every real press event regardless of frame rate, so a fast tap is never
+  silently lost, however slow rendering gets. `BH_FOV_DEGREES` env var
+  added alongside for scripted testing at a given zoom level.
+
 **A benchmarking mistake worth remembering**: partway through this work a
 suspected ~30x single-hole regression was chased for a while (compile-time
 kernel dispatch via `if constexpr`, scalar-unpacking hole data to avoid
