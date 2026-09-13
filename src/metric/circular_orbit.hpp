@@ -83,9 +83,18 @@ inline State perturbToDecayingOrbit(State s, Real angularMomentumFactor, Real hx
     const Real c = spatial + 1.0; // p.p = -1 => a*pt^2 + b*pt + (spatial+1) = 0
     const Real disc = b * b - 4.0 * a * c;
     if (disc >= 0.0 && a != 0.0) {
-        // Negative-energy-convention branch (p_t < 0, E = -p_t > 0),
-        // matching circularOrbitState above.
-        s.pt = (-b - std::sqrt(disc)) / (2.0 * a);
+        // Want the future-directed root (p_t < 0, E = -p_t > 0), matching
+        // circularOrbitState above. a = g^tt = -1-f is always negative
+        // outside the horizon, which *flips* the usual intuition about
+        // which sign of the +/- gives the more-negative root: with a<0,
+        // dividing by 2a reverses the ordering, so "+sqrt" in the numerator
+        // is the one that comes out more negative here, not "-sqrt". Get
+        // this backwards and a planet's coordinate time runs backward
+        // (caught exactly this way: a negative accumulated state.t on the
+        // one planet built through this function, while the other two --
+        // built directly by circularOrbitState, untouched by this bug --
+        // had positive, increasing coordinate time as they should).
+        s.pt = (-b + std::sqrt(disc)) / (2.0 * a);
     }
     return s;
 }

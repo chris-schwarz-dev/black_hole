@@ -9,7 +9,7 @@
 // other. Integrated on the host, once per frame: there are only a handful
 // of them, so this is cheap compared to the per-pixel GPU ray march.
 
-#include "integrator/rk4.hpp"
+#include "integrator/rkf45.hpp"
 #include "math/vec3.hpp"
 #include "metric/circular_orbit.hpp"
 #include "metric/geodesic.hpp"
@@ -31,6 +31,24 @@ struct Planet {
     // simulation. 1.0 = unstretched sphere.
     Real stretchFactor = 1.0;
     int nearestHole = 0;
+    // Time dilation bookkeeping: state.t is the *coordinate* time elapsed
+    // (the t-component of position, integrated along with the rest of the
+    // state); properTime is the actual proper time this planet has
+    // experienced. For a timelike geodesic normalized so p.p=-1 (true for
+    // every state built by circularOrbitState/perturbToDecayingOrbit and
+    // preserved by geodesic motion), the affine parameter *is* proper time
+    // by construction -- so properTime is just the total affine-parameter
+    // span updatePlanets has integrated over, no separate computation
+    // needed. The two diverge from both gravitational and kinematic
+    // (orbital-velocity) time dilation; comparing them is literally what
+    // "time dilation" means for an orbiting observer.
+    Real properTime = 0.0;
+    // Adaptive integrator step-size hint, carried across frames (across
+    // calls to updatePlanets) so it doesn't have to re-ramp up from a small
+    // guess every single frame -- same idea as the render kernel's `h`,
+    // just persisted longer since a planet's motion spans many frames
+    // rather than being re-derived once per pixel per frame.
+    Real stepSizeHint = 0.05;
 };
 
 struct PlanetSystem {
@@ -62,53 +80,75 @@ inline void setupDefaultPlanets(PlanetSystem& sys, const Scene& scene) {
     }
 }
 
-// Integrates every alive planet forward by dtCoordinateTime (same
-// geometric time units as the rest of the scene), fixed-step RK4
-// subdivided so one frame's dt is never a single huge, inaccurate step.
-// "Consumes" (stops updating/rendering) a planet once it crosses inside
-// 1.5x any hole's horizon radius -- a simple capture criterion, not a
-// physically modeled infall/merger.
-inline void updatePlanets(PlanetSystem& sys, const Scene& scene, Real dtCoordinateTime) {
-    constexpr Real kMaxSubstep = 0.05;
-    const int substeps =
-        dtCoordinateTime > 0.0 ? static_cast<int>(dtCoordinateTime / kMaxSubstep) + 1 : 0;
-    const Real h = substeps > 0 ? dtCoordinateTime / substeps : 0.0;
+// Distance to the nearest hole, in units of that hole's own horizon radius
+// (so the ratio means the same thing regardless of which hole's mass) --
+// shared by updatePlanets's capture check/stretch ramp.
+inline Real nearestHoleRatio(const GeodesicState& state, const Scene& scene, int& outNearestHole) {
+    Real bestRatio = 1e300;
+    for (int hIdx = 0; hIdx < scene.count; ++hIdx) {
+        const BlackHoleInstance& hole = scene.holes[hIdx];
+        const Real r = kerrSchildRadius(state.x - hole.x, state.y - hole.y, state.z - hole.z, hole.params.spin);
+        const Real rHorizon = outerHorizonRadius(hole.params);
+        const Real ratio = r / rHorizon;
+        if (ratio < bestRatio) {
+            bestRatio = ratio;
+            outNearestHole = hIdx;
+        }
+    }
+    return bestRatio;
+}
+
+// Integrates every alive planet forward by dTau (proper time -- see the
+// comment on Planet::properTime for why the affine parameter and proper
+// time are the same thing here), using the same adaptive RKF45 integrator
+// the render kernel uses for photons (integrator/rkf45.hpp), not a fixed
+// step. This isn't just for consistency: a genuinely plunging trajectory
+// passes through the same sharply-increasing curvature near the horizon
+// that motivated adaptive stepping for light in the first place, and a
+// fixed step tuned for a gentle circular orbit turned out to be nowhere
+// near small enough there -- caught by an integration that looked fine
+// for 3-4 steps (radius correctly shrinking) and then blew up from r~3.6
+// to r~650 in a single fixed step once curvature ramped up faster than the
+// step size could track. The capture check now also runs *inside* the
+// substep loop (via adaptiveStep's `usedStep` output to track progress
+// toward dTau exactly), so a planet is flagged captured before any step
+// that would carry it into that numerically extreme region, not after.
+inline void updatePlanets(PlanetSystem& sys, const Scene& scene, Real dTau) {
+    if (dTau <= 0.0) return;
+    constexpr Real kMaxStep = 0.1;
+    constexpr Real kMinStep = 1e-6;
+    constexpr Real kRelTolerance = 1e-9;
+    constexpr int kMaxIterationsPerCall = 20000; // defensive cap, not expected to bind in practice
 
     for (int i = 0; i < sys.count; ++i) {
         Planet& p = sys.planets[i];
         if (!p.alive) continue;
 
-        for (int step = 0; step < substeps; ++step) {
-            p.state = rk4Step(p.state, h, [&](const GeodesicState& st) { return sceneGeodesicRHS(st, scene); });
-        }
-
-        // Track distance to the nearest hole (in units of that hole's own
-        // horizon radius, so the stretch ramp means the same thing
-        // regardless of which hole's mass) both to decide capture and to
-        // drive the tidal-stretch visual as it gets close.
-        Real bestRatio = 1e300;
-        for (int hIdx = 0; hIdx < scene.count; ++hIdx) {
-            const BlackHoleInstance& hole = scene.holes[hIdx];
-            const Real r = kerrSchildRadius(p.state.x - hole.x, p.state.y - hole.y, p.state.z - hole.z, hole.params.spin);
-            const Real rHorizon = outerHorizonRadius(hole.params);
-            const Real ratio = r / rHorizon;
-            if (ratio < bestRatio) {
-                bestRatio = ratio;
-                p.nearestHole = hIdx;
+        Real remaining = dTau;
+        for (int iter = 0; iter < kMaxIterationsPerCall && remaining > 0.0; ++iter) {
+            const Real bestRatio = nearestHoleRatio(p.state, scene, p.nearestHole);
+            if (bestRatio <= 1.5) {
+                p.alive = false;
+                break;
             }
+            // Ramp stretch from 1x (ratio >= 4, "far") up to 3.5x (ratio ==
+            // 1.5, about to be consumed). Quadratic so it stays subtle
+            // until the final approach, then escalates.
+            const Real farRatio = 4.0, nearRatio = 1.5;
+            Real tt = (farRatio - bestRatio) / (farRatio - nearRatio);
+            tt = tt < 0.0 ? 0.0 : (tt > 1.0 ? 1.0 : tt);
+            p.stretchFactor = 1.0 + tt * tt * 2.5;
+
+            const Real tol = kRelTolerance * (bestRatio > 1.0 ? bestRatio : 1.0);
+            Real h = p.stepSizeHint > remaining ? remaining : p.stepSizeHint;
+            if (h < kMinStep) h = kMinStep;
+            Real usedStep = h;
+            p.state = adaptiveStep(p.state, h, tol, kMinStep, kMaxStep,
+                                    [&](const GeodesicState& st) { return sceneGeodesicRHS(st, scene); }, &usedStep);
+            p.stepSizeHint = h; // carried to the next iteration/frame
+            p.properTime += usedStep;
+            remaining -= usedStep;
         }
-        if (bestRatio <= 1.5) {
-            p.alive = false;
-            continue;
-        }
-        // Ramp stretch from 1x (ratio >= 4, "far") up to 3.5x (ratio == 1.5,
-        // about to be consumed). Quadratic so it stays subtle until the
-        // final approach, then escalates -- more dramatic right at the end
-        // rather than a uniform stretch the whole way in.
-        const Real farRatio = 4.0, nearRatio = 1.5;
-        Real t = (farRatio - bestRatio) / (farRatio - nearRatio);
-        t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
-        p.stretchFactor = 1.0 + t * t * 2.5;
     }
 }
 

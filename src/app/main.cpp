@@ -158,6 +158,7 @@ struct InputEvents {
     bool spinDown = false, spinUp = false, diskToggle = false, orbitToggle = false;
     bool mouseToggle = false, screenshot = false;
     bool bendLightToggle = false, gravRedshiftToggle = false, dopplerRedshiftToggle = false;
+    bool iscoMarkerToggle = false, hotSpotToggle = false;
 };
 
 void scrollCallback(GLFWwindow* w, double /*xoffset*/, double yoffset) {
@@ -184,6 +185,8 @@ void keyCallback(GLFWwindow* w, int key, int /*scancode*/, int action, int /*mod
         case GLFW_KEY_1: events->bendLightToggle = true; break;
         case GLFW_KEY_2: events->gravRedshiftToggle = true; break;
         case GLFW_KEY_3: events->dopplerRedshiftToggle = true; break;
+        case GLFW_KEY_I: events->iscoMarkerToggle = true; break;
+        case GLFW_KEY_H: events->hotSpotToggle = true; break;
         default: break;
     }
 }
@@ -192,9 +195,10 @@ void keyCallback(GLFWwindow* w, int key, int /*scancode*/, int action, int /*mod
 // each frame takes -- there's no live playback involved, so this isn't
 // limited by interactive frame rate the way the windowed mode is. See
 // scene/cinematic_path.hpp and DESIGN.md section 19.
-void runCinematicSequence(const char* outputDir, const bh::Scene& scene, const bh::PlanetSystem& planets,
+void runCinematicSequence(const char* outputDir, const bh::Scene& sceneIn, const bh::PlanetSystem& planets,
                            const bh::PhysicsToggles& toggles, int width, int height, double fps,
                            double orbitSecondsOverride, double zoomSecondsOverride, double fovRadians) {
+    bh::Scene scene = sceneIn; // local mutable copy -- hot spot phase advances with virtual time below
     bh::CinematicPath path = bh::CinematicPath::forScene(scene, fovRadians);
     if (orbitSecondsOverride > 0.0) path.orbitSeconds = orbitSecondsOverride;
     if (zoomSecondsOverride > 0.0) path.zoomSeconds = zoomSecondsOverride;
@@ -219,6 +223,9 @@ void runCinematicSequence(const char* outputDir, const bh::Scene& scene, const b
     const auto startTime = std::chrono::steady_clock::now();
     for (int i = 0; i < totalFrames; ++i) {
         const double t = i / fps;
+        for (int hIdx = 0; hIdx < scene.count; ++hIdx) {
+            scene.holes[hIdx].disk.hotSpot.elapsedTime = t; // virtual time, not wall-clock -- keeps the spot's motion tied to the video's own timeline
+        }
         bh::Camera camera;
         camera.verticalFovRadians = fovRadians;
         path.evaluate(t, camera);
@@ -282,6 +289,7 @@ int main() {
         "  O     toggle orbital motion (multi-hole scenes)\n"
         "  1     toggle light bending (geodesic vs. straight-line rays)\n"
         "  2     toggle gravitational redshift      3  toggle Doppler redshift/beaming\n"
+        "  I     toggle ISCO marker ring             H  toggle disk hot spot\n"
         "  F12   save a screenshot (screenshot_NNN.ppm, this directory)\n"
         "  Esc   quit\n");
 
@@ -389,6 +397,12 @@ int main() {
     if (const char* v = std::getenv("BH_BEND_LIGHT")) toggles.bendLight = std::atoi(v) != 0;
     if (const char* v = std::getenv("BH_GRAV_REDSHIFT")) toggles.gravRedshift = std::atoi(v) != 0;
     if (const char* v = std::getenv("BH_DOPPLER_REDSHIFT")) toggles.dopplerRedshift = std::atoi(v) != 0;
+    if (const char* v = std::getenv("BH_ISCO_MARKER")) {
+        for (int i = 0; i < scene.count; ++i) scene.holes[i].disk.showIscoMarker = std::atoi(v) != 0;
+    }
+    if (const char* v = std::getenv("BH_HOT_SPOT")) {
+        for (int i = 0; i < scene.count; ++i) scene.holes[i].disk.hotSpot.enabled = std::atoi(v) != 0;
+    }
 
     // Cinematic mode: render a scripted flythrough to a PPM sequence instead
     // of opening the interactive loop at all -- see scene/cinematic_path.hpp
@@ -492,6 +506,20 @@ int main() {
         }
         inputEvents.dopplerRedshiftToggle = false;
 
+        if (inputEvents.iscoMarkerToggle) {
+            const bool nowOn = !scene.holes[0].disk.showIscoMarker;
+            for (int i = 0; i < scene.count; ++i) scene.holes[i].disk.showIscoMarker = nowOn;
+            std::printf("[black_hole] ISCO marker %s\n", nowOn ? "on" : "off");
+        }
+        inputEvents.iscoMarkerToggle = false;
+
+        if (inputEvents.hotSpotToggle) {
+            const bool nowOn = !scene.holes[0].disk.hotSpot.enabled;
+            for (int i = 0; i < scene.count; ++i) scene.holes[i].disk.hotSpot.enabled = nowOn;
+            std::printf("[black_hole] disk hot spot %s\n", nowOn ? "on" : "off");
+        }
+        inputEvents.hotSpotToggle = false;
+
         const bool takeScreenshot = inputEvents.screenshot;
         inputEvents.screenshot = false;
 
@@ -509,6 +537,13 @@ int main() {
         }
         if (planetsEnabled && clampedDt > 0.0) {
             bh::updatePlanets(planets, scene, clampedDt * planetTimeScale);
+        }
+        if (clampedDt > 0.0) {
+            // Reuses planetTimeScale (real seconds -> geometric time units)
+            // for the same "lively default speed" reason planets do.
+            for (int i = 0; i < scene.count; ++i) {
+                scene.holes[i].disk.hotSpot.elapsedTime += clampedDt * planetTimeScale;
+            }
         }
 
         int fbWidth, fbHeight;
@@ -561,6 +596,23 @@ int main() {
                         scene.count, scene.holes[0].params.spin);
             framesSinceFpsPrint = 0;
             lastFpsPrint = fpsNow;
+
+            // Time dilation readout: state.t (coordinate time) vs.
+            // properTime (what the planet actually experiences) for each
+            // alive planet -- see the comment on Planet::properTime for why
+            // the affine parameter we already integrate over *is* proper
+            // time here, no separate computation needed. The two diverge
+            // from gravitational + orbital-velocity time dilation combined.
+            if (planetsEnabled) {
+                for (int i = 0; i < planets.count; ++i) {
+                    const bh::Planet& p = planets.planets[i];
+                    if (!p.alive) continue;
+                    const bh::Real dilation = p.properTime > 1e-9 ? p.state.t / p.properTime : 1.0;
+                    const bh::Real dbgR = bh::kerrSchildRadius(p.state.x - scene.holes[0].x, p.state.y - scene.holes[0].y, p.state.z - scene.holes[0].z, scene.holes[0].params.spin);
+                    std::printf("[black_hole]   planet %d: coordinate time t=%.2f, proper time tau=%.2f (dt/dtau ~ %.3f) r=%.2f\n",
+                                i, p.state.t, p.properTime, dilation, dbgR);
+                }
+            }
         }
 
         if (autoExitFrames >= 0 && frame >= autoExitFrames) {

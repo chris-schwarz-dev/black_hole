@@ -657,6 +657,104 @@ Varying *inclination* over the path instead (e.g. sweeping from near
 pole-on to near edge-on) would visibly show the shadow going from circular
 to D-shaped, which a pure-azimuth orbit cannot.
 
+## 20. Varying inclination, time dilation, ISCO marker, hot spot, ffmpeg
+
+- **Cinematic path now varies inclination**, not just azimuth, over the
+  orbit (one smooth low-high-low cycle per orbit, `CinematicPath::inclinationLowRadians/
+  inclinationHighRadians`) -- exactly the fix section 19 flagged as needed,
+  since a fixed-inclination orbit can't show Kerr's axisymmetric shadow
+  changing shape. Verified: a mid-orbit frame (near the inclination peak)
+  shows the disk opening up into a much more face-on view compared to the
+  edge-on start/end frames.
+- **ffmpeg installed** user-locally (`~/.local/bin`, a static build, no
+  root needed -- this machine has no passwordless sudo) since the
+  distro package needs root. Used to actually assemble a test cinematic
+  sequence into an MP4, confirming the whole pipeline end-to-end rather
+  than just trusting the PPM frames looked right individually.
+- **Time dilation readout**: `Planet::properTime`, alongside the
+  already-tracked `state.t` (coordinate time). For a timelike geodesic
+  normalized so `p.p = -1` (true for every planet state this project
+  builds), the affine parameter integrated over *is* proper time by
+  construction -- so this needed no new integration, just accumulating the
+  span `updatePlanets()` already integrates over into a separate field
+  alongside the coordinate-time component the state was already tracking.
+  Printed to the console once a second (alongside the fps line) for every
+  alive planet: coordinate time, proper time, and their ratio. Renamed
+  `updatePlanets`'s parameter from the misleading `dtCoordinateTime` to
+  `dTau` while touching this -- it was never coordinate time, it's the
+  proper-time span to integrate over, and the old name would have actively
+  misled anyone reading the time-dilation code next to it.
+- **ISCO marker**: `DiskParams::showIscoMarker`, a thin fixed-color ring
+  exactly at the inner edge, checked independently of whether the disk
+  itself is enabled (restructured the disk-crossing check in raytracer.cu
+  so the crossing radius is computed unconditionally, disk hit and ISCO
+  marker are then just two independent tests against it) -- so it works
+  as a reference even with `K` (disk toggle) off. Verified: a clean thin
+  ring, visibly lensed/wrapped behind the shadow same as the disk itself,
+  confirming it goes through the same geodesic geometry rather than being
+  drawn as a screen-space overlay.
+- **Disk hot spot**: `DiskParams::HotSpot`, a bright clump at a fixed disk
+  radius whose azimuthal position advances using the *same*
+  `circularOrbitOmega` the disk fluid itself uses, so it stays embedded in
+  the disk rather than sliding across it. Smooth (Gaussian, no hard edges)
+  angular x radial falloff boosts both brightness and temperature on top of
+  the disk's normal shading, so it still picks up the same Doppler beaming
+  and redshift as the material around it. Verified by diffing a render
+  against the same scene with the spot disabled: a clean, localized,
+  clump-shaped difference (not scattered noise) right at the expected
+  radius -- confirming the effect is real and correctly localized, even
+  though at the specific test camera angle it visually blended into the
+  already-bright approaching-side arc rather than standing out sharply
+  (a framing/phase coincidence, not a bug -- `phase0` moves it).
+
+## 21. Two real bugs found while validating section 20's time dilation readout
+
+Adding the time dilation printout immediately exposed two genuine physics
+bugs in the planet code that had been present since Phase "orbiting bodies"
+-- neither was visible before because nothing had printed per-planet state
+in a way that made them obvious.
+
+**Bug 1 -- wrong root of the mass-shell quadratic.** `perturbToDecayingOrbit`
+(`metric/circular_orbit.hpp`) solves `a*p_t^2 + b*p_t + c = 0` for `p_t`
+after reducing angular momentum, picking the future-directed (`p_t < 0`)
+root. `a = g^tt` is always negative outside the horizon, which *flips*
+the usual intuition about which quadratic root comes out more negative:
+with `a<0`, `(-b+sqrt(disc))/(2a)` is the more-negative root, not
+`(-b-sqrt(disc))/(2a)` -- the code had the sign backwards. Caught directly
+by the new readout: the perturbed planet's accumulated coordinate time was
+*negative*, i.e. running backward, while the two untouched planets (built
+directly by `circularOrbitState`, never routed through this function) had
+positive, correctly increasing coordinate time. Fixed by flipping which
+root is selected; verified all three planets now show positive time and a
+dilation ratio > 1 (as physically required for any bound orbit outside the
+horizon), with the plunging planet's ratio highest early on since it's
+diving into the region where dilation is strongest.
+
+**Bug 2 -- fixed-step integration wasn't robust enough for a real plunge.**
+Fixing bug 1 changed the perturbed orbit's actual trajectory (the wrong
+sign was, after all, integrating different, wrong physics), which exposed
+a second, independent problem: `updatePlanets` used a plain fixed-step RK4
+(`kMaxSubstep = 0.05`), tuned against gentle circular orbits, not the
+sharply increasing curvature a genuinely plunging trajectory passes
+through near the horizon -- exactly the regime that motivated adaptive
+stepping for photons in the first place (section 12). Watching the radius
+directly (added a temporary, then kept, radius column in the readout) showed
+it shrinking correctly and smoothly (9.00 -> 8.03 -> 6.39 -> 3.59) and then
+exploding to r~650 in a single subsequent fixed step -- a clear numerical
+blow-up, not physics. Fixed by switching `updatePlanets` to the same
+adaptive RKF45 integrator (`integrator/rkf45.hpp`) the render kernel
+already uses, with the capture check now run *inside* the substep loop
+(via a new `usedStep` output parameter on `adaptiveStep`, needed because
+the existing `h` output is the recommended *next* step, not what was
+actually used for the step just taken -- a caller tracking progress toward
+a target span, unlike the render kernel's "march until some other
+termination condition" usage, needs the real value) so a planet is flagged
+captured before any step that would carry it into the numerically extreme
+region past the horizon, not after. Verified: the plunging planet now
+shrinks smoothly through the same radii as before and then is cleanly
+captured (disappears from the log, `alive=false`) instead of blowing up;
+the stable circular planet is unaffected (still exactly r=12.50 throughout).
+
 **A benchmarking mistake worth remembering**: partway through this work a
 suspected ~30x single-hole regression was chased for a while (compile-time
 kernel dispatch via `if constexpr`, scalar-unpacking hole data to avoid

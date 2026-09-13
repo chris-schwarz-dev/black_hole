@@ -43,6 +43,8 @@ Prints its control scheme on startup:
 - **1** — toggle light bending (geodesic vs. straight-line rays — see how
   much of the image is actually the lensing)
 - **2** / **3** — toggle gravitational / Doppler redshift+beaming independently
+- **I** — toggle a thin marker ring at the ISCO (works even with the disk off)
+- **H** — toggle a bright orbiting hot spot embedded in the disk
 - **F12** — save a screenshot (`screenshot_NNN.ppm` in the working directory)
 - **Esc** — quit
 
@@ -62,6 +64,12 @@ camera control responsive on hardware far from real-time.
   **off** for now; when on: two on stable circular orbits, one deliberately
   on a decaying orbit that plunges in during normal viewing).
 - `BH_PLANET_TIME_SCALE=<real seconds -> geometric time units>` (default 4).
+  Once a second, the console also prints each alive planet's coordinate
+  time vs. proper time, their ratio, and current radius — a live time
+  dilation readout (see DESIGN.md sections 20-21, including two real bugs
+  this readout caught).
+- `BH_ISCO_MARKER=1` — start with the ISCO marker ring on.
+- `BH_HOT_SPOT=1` — start with the disk hot spot on.
 - `BH_DISK_OFF=1` — disable the disk(s) at startup.
 - `BH_DISK_OUTER=<M>`, `BH_DISK_TEMP=<Kelvin>`, `BH_DISK_BRIGHTNESS=<scale>`
   — tune hole 0's disk (default outer radius is 10x its ISCO; default peak
@@ -113,13 +121,19 @@ from rendering a fixed camera path to a PPM sequence at a fixed *virtual*
 frame rate, independent of how long each frame actually takes — the same
 way any offline-rendered shot works, not by making rendering itself fast.
 The path: wide establishing shot (whole disk visible) → one orbit around
-the hole → smooth zoom into a close approach.
+the hole, sweeping inclination from edge-on up toward face-on and back
+(shows the shadow's own shape changing for a spinning hole, which a
+fixed-inclination orbit can't — Kerr is exactly axisymmetric in azimuth) →
+smooth zoom into a close approach.
 
 ```sh
 BH_CINEMATIC_DIR=/tmp/bh_flythrough ./build/black_hole
 # ... wait (this can take a while at full settings on slow hardware) ...
 ffmpeg -framerate 24 -i /tmp/bh_flythrough/frame_%05d.ppm -c:v libx264 -pix_fmt yuv420p /tmp/bh_flythrough/cinematic.mp4
 ```
+
+(No `ffmpeg` in `PATH`? A static build with no root needed:
+`curl -sL https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz | tar -xJ -C /tmp && cp /tmp/ffmpeg-*-amd64-static/{ffmpeg,ffprobe} ~/.local/bin/`.)
 
 - `BH_CINEMATIC_WIDTH`/`BH_CINEMATIC_HEIGHT` (default 960x540), `BH_CINEMATIC_FPS`
   (default 24) — output resolution and frame rate.

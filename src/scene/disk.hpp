@@ -11,6 +11,28 @@
 
 namespace bh {
 
+// A bright clump embedded in the disk, orbiting at a fixed radius --
+// modeled loosely on the "hot spot" explanation for quasi-periodic
+// variability seen in real accreting black holes. Its brightness/color
+// boost is added on top of the disk's normal shading (render/disk_shading.cuh),
+// so it still picks up the same Doppler beaming and redshift as the disk
+// material around it: brighter and bluer when swinging toward the camera,
+// dimmer and redder swinging away, on top of its own baseline boost.
+struct HotSpot {
+    bool enabled = false;
+    Real radius = 9.0;        // set relative to the ISCO -- see applyIscoDefault()
+    Real phase0 = 0.0;        // initial azimuthal angle, radians
+    Real angularWidth = 0.35; // half-width of the bright clump, radians
+    Real radialWidth = 1.2;   // half-width in disk-radius units
+    Real brightnessBoost = 5.0;
+    Real temperatureBoost = 0.6; // fractional peak-temperature increase at the spot's center
+    // Accumulated (real-time * a time scale, see app/main.cpp) -- the
+    // spot's current azimuthal position is phase0 + omega(radius)*elapsedTime,
+    // computed in render/disk_shading.cuh using the same circular-orbit
+    // angular velocity as the disk fluid itself.
+    Real elapsedTime = 0.0;
+};
+
 struct DiskParams {
     Real innerRadius = 6.0;   // set from the spin-dependent ISCO -- see applyIscoDefault()
     Real outerRadius = 60.0;  // set as a multiple of innerRadius -- see applyIscoDefault()
@@ -36,6 +58,11 @@ struct DiskParams {
     // see render/disk_shading.cuh. For figuring out what temperature range
     // is actually visible before tuning color/brightness constants blind.
     bool debugTemperatureView = false;
+    // A thin bright ring marking the ISCO -- i.e. exactly the disk's own
+    // inner edge -- visible even with the disk itself off, as a reference
+    // for "this is where stable orbits stop existing".
+    bool showIscoMarker = false;
+    HotSpot hotSpot;
 };
 
 // Prograde equatorial ISCO radius (Bardeen, Press & Teukolsky 1972). The
@@ -56,6 +83,7 @@ inline void applyIscoDefault(DiskParams& disk, const BlackHoleParams& bh) {
     // (see the colorFalloffPower comment above) -- 10x gives a real
     // gradient across the visible disk instead of a uniformly bright ring.
     disk.outerRadius = disk.innerRadius * 10.0;
+    disk.hotSpot.radius = disk.innerRadius * 1.5;
 }
 
 } // namespace bh

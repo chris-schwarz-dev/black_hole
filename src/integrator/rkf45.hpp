@@ -47,13 +47,19 @@ BH_HOST_DEVICE inline RKF45Result<State> rkf45Step(const State& s, Real h, Rhs&&
 // Drives rkf45Step with standard step-doubling/halving error control.
 // Returns the accepted state and writes the step size to use *next* time
 // through `h` (the caller keeps `h` across iterations of its marching loop
-// rather than recomputing a guess from scratch every step).
+// rather than recomputing a guess from scratch every step) -- note this is
+// NOT the step size that was actually used for the accepted step whenever
+// one or more shrink retries happened first; a caller that needs to know
+// exactly how far it advanced (e.g. to track progress toward a target
+// affine-parameter span, as opposed to just marching until some other
+// termination condition) must pass `usedStep`.
 //
 // `tolerance` is an absolute error tolerance in the same units as
 // State::errorNorm's return value -- the caller picks it based on the
 // physical scale of the problem (e.g. scaled by distance from the hole).
 template <typename State, typename Rhs>
-BH_HOST_DEVICE inline State adaptiveStep(const State& s, Real& h, Real tolerance, Real hMin, Real hMax, Rhs&& rhs) {
+BH_HOST_DEVICE inline State adaptiveStep(const State& s, Real& h, Real tolerance, Real hMin, Real hMax, Rhs&& rhs,
+                                          Real* usedStep = nullptr) {
     constexpr Real kSafety = 0.9;
     constexpr Real kMaxGrowth = 5.0;
     constexpr Real kMinShrink = 0.1;
@@ -64,6 +70,7 @@ BH_HOST_DEVICE inline State adaptiveStep(const State& s, Real& h, Real tolerance
         const Real err = res.errorNorm;
 
         if (err <= tolerance || h <= hMin) {
+            if (usedStep) *usedStep = h;
             const Real ratio = err > 1e-300 ? tolerance / err : kMaxGrowth * kMaxGrowth; // effectively "huge"
             Real growth = kSafety * pow(ratio, 0.2);
             growth = growth < kMaxGrowth ? growth : kMaxGrowth;
@@ -81,6 +88,7 @@ BH_HOST_DEVICE inline State adaptiveStep(const State& s, Real& h, Real tolerance
     }
     // Ran out of retries (pathological error growth) -- accept whatever the
     // last, smallest-h attempt gave rather than stalling the whole ray.
+    if (usedStep) *usedStep = h;
     return rkf45Step(s, h, rhs).value;
 }
 

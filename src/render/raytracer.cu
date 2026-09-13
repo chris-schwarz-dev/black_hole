@@ -237,30 +237,32 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
             const Real yc = prev.y + tFrac * (s.y - prev.y);
             if constexpr (SingleHole) {
                 const BlackHoleInstance& h0 = scene.holes[0];
-                if (h0.diskEnabled) {
-                    const Real lx = xc - h0.x, ly = yc - h0.y;
-                    const Real rc = kerrSchildRadius(lx, ly, 0.0, h0.params.spin);
-                    if (rc >= h0.disk.innerRadius && rc <= h0.disk.outerRadius) {
-                        const Real ptc = prev.pt + tFrac * (s.pt - prev.pt);
-                        const Real pxc = prev.px + tFrac * (s.px - prev.px);
-                        const Real pyc = prev.py + tFrac * (s.py - prev.py);
-                        const Real pzc = prev.pz + tFrac * (s.pz - prev.pz);
-                        diskColor = shadeDisk(lx, ly, rc, h0.params, h0.disk, toggles, ptc, pxc, pyc, pzc);
-                        hitDisk = true;
-                    }
+                const Real lx = xc - h0.x, ly = yc - h0.y;
+                const Real rc = kerrSchildRadius(lx, ly, 0.0, h0.params.spin);
+                if (h0.diskEnabled && rc >= h0.disk.innerRadius && rc <= h0.disk.outerRadius) {
+                    const Real ptc = prev.pt + tFrac * (s.pt - prev.pt);
+                    const Real pxc = prev.px + tFrac * (s.px - prev.px);
+                    const Real pyc = prev.py + tFrac * (s.py - prev.py);
+                    const Real pzc = prev.pz + tFrac * (s.pz - prev.pz);
+                    diskColor = shadeDisk(lx, ly, rc, h0.params, h0.disk, toggles, ptc, pxc, pyc, pzc);
+                    hitDisk = true;
+                } else if (tryShadeIscoMarker(rc, h0.disk, diskColor)) {
+                    hitDisk = true;
                 }
             } else {
                 for (int h_i = 0; h_i < scene.count; ++h_i) {
                     const BlackHoleInstance& hole = scene.holes[h_i];
-                    if (!hole.diskEnabled) continue;
                     const Real lx = xc - hole.x, ly = yc - hole.y;
                     const Real rc = kerrSchildRadius(lx, ly, 0.0, hole.params.spin);
-                    if (rc >= hole.disk.innerRadius && rc <= hole.disk.outerRadius) {
+                    if (hole.diskEnabled && rc >= hole.disk.innerRadius && rc <= hole.disk.outerRadius) {
                         const Real ptc = prev.pt + tFrac * (s.pt - prev.pt);
                         const Real pxc = prev.px + tFrac * (s.px - prev.px);
                         const Real pyc = prev.py + tFrac * (s.py - prev.py);
                         const Real pzc = prev.pz + tFrac * (s.pz - prev.pz);
                         diskColor = shadeDisk(lx, ly, rc, hole.params, hole.disk, toggles, ptc, pxc, pyc, pzc);
+                        hitDisk = true;
+                        break;
+                    } else if (tryShadeIscoMarker(rc, hole.disk, diskColor)) {
                         hitDisk = true;
                         break;
                     }

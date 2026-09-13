@@ -33,7 +33,17 @@ namespace bh {
 struct CinematicPath {
     Real wideDistance = 60.0;
     Real closeDistance = 25.0;
-    Real inclinationRadians = 0.24; // ~14 degrees above the disk plane
+    // Inclination sweeps smoothly between these over the orbit (one full
+    // low-high-low cycle per orbit, so it's back at inclinationLowRadians
+    // when the zoom phase starts) instead of staying fixed. Since Kerr is
+    // exactly axisymmetric, a fixed-inclination orbit can never show the
+    // shadow's own shape changing (a spinning hole's D-shaped asymmetry
+    // always looks the same relative to the current viewpoint) -- only
+    // *inclination* reveals that, sweeping from near edge-on (shadow most
+    // asymmetric, disk most edge-on) to more face-on (shadow rounder, disk
+    // opening up) and back.
+    Real inclinationLowRadians = 0.175;  // ~10 degrees
+    Real inclinationHighRadians = 1.134; // ~65 degrees
     Real orbitSeconds = 12.0;
     Real zoomSeconds = 6.0;
 
@@ -61,19 +71,24 @@ struct CinematicPath {
     // or the scene's overall center of interest -- sits there, true for
     // every default scene in scene/scene_setup.hpp).
     void evaluate(Real t, Camera& cam) const {
-        Real azimuth, distance;
+        Real azimuth, distance, inclination;
         if (t < orbitSeconds) {
-            azimuth = 2.0 * kPi * (t / orbitSeconds);
+            const Real orbitT = t / orbitSeconds;
+            azimuth = 2.0 * kPi * orbitT;
             distance = wideDistance;
+            // One low-high-low cycle per orbit: 0 at start/end, 1 at the midpoint.
+            const Real sweep = 0.5 - 0.5 * std::cos(2.0 * kPi * orbitT);
+            inclination = inclinationLowRadians + (inclinationHighRadians - inclinationLowRadians) * sweep;
         } else {
             azimuth = 2.0 * kPi; // hold heading; only distance changes from here
             Real zt = (t - orbitSeconds) / zoomSeconds;
             zt = zt < 0.0 ? 0.0 : (zt > 1.0 ? 1.0 : zt);
             const Real ease = zt * zt * (3.0 - 2.0 * zt); // smoothstep
             distance = wideDistance + (closeDistance - wideDistance) * ease;
+            inclination = inclinationLowRadians; // back where the orbit ended; hold for the close approach
         }
 
-        const Real ci = std::cos(inclinationRadians), si = std::sin(inclinationRadians);
+        const Real ci = std::cos(inclination), si = std::sin(inclination);
         const Vec3 position(distance * ci * std::cos(azimuth), distance * ci * std::sin(azimuth), distance * si);
 
         const Vec3 forward = (position * -1.0).normalized();

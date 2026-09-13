@@ -79,6 +79,26 @@ __device__ inline Real diskFluxShape(Real r, Real rIsco) {
     return raw / kPeakShapeValue;
 }
 
+// How much of a brightness/temperature boost the hot spot (scene/disk.hpp)
+// contributes at this disk point, in [0,1] -- a smooth (Gaussian-ish, no
+// hard edges) product of angular and radial falloff around the spot's
+// current position. The spot's azimuthal position advances using the same
+// circular-orbit angular velocity as the disk fluid itself, so it stays
+// embedded in the disk rather than sliding across it.
+__device__ inline Real hotSpotFalloff(Real x, Real y, Real r, const BlackHoleParams& bh, const HotSpot& spot) {
+    if (!spot.enabled) return 0.0;
+    constexpr Real kPi = 3.14159265358979323846;
+    const Real phiC = atan2(y, x);
+    const Real spotOmega = circularOrbitOmega(spot.radius, bh);
+    const Real spotPhase = spot.phase0 + spotOmega * spot.elapsedTime;
+    Real deltaPhi = phiC - spotPhase;
+    deltaPhi -= 2.0 * kPi * floor((deltaPhi + kPi) / (2.0 * kPi)); // wrap to [-pi,pi]
+    const Real angularFalloff = exp(-(deltaPhi * deltaPhi) / (spot.angularWidth * spot.angularWidth));
+    const Real dr = r - spot.radius;
+    const Real radialFalloff = exp(-(dr * dr) / (spot.radialWidth * spot.radialWidth));
+    return angularFalloff * radialFalloff;
+}
+
 // Combines the above into an observed color: gravitational + Doppler shift
 // moves both the apparent temperature (hence blackbody color) and, via g^4,
 // the apparent brightness -- relativistic beaming, the classic
@@ -88,10 +108,13 @@ __device__ inline Vec3 shadeDisk(Real x, Real y, Real r, const BlackHoleParams& 
     const RedshiftParts parts = diskRedshiftFactor(x, y, r, bh, pt, px, py, pz);
     const Real gFactor = (toggles.gravRedshift ? parts.grav : 1.0) * (toggles.dopplerRedshift ? parts.doppler : 1.0);
     const Real flux = diskFluxShape(r, disk.innerRadius);
+    const Real spotAmount = hotSpotFalloff(x, y, r, bh, disk.hotSpot);
+
     // Color uses colorFalloffPower (see scene/disk.hpp), not the physical
     // 0.25 -- brightness below still uses the raw flux, so this only
-    // affects hue, not exposure.
-    const Real tEmit = disk.peakTemperatureK * pow(flux, disk.colorFalloffPower);
+    // affects hue, not exposure. The hot spot additionally boosts apparent
+    // temperature right at its center, on top of the ambient disk color.
+    const Real tEmit = disk.peakTemperatureK * pow(flux, disk.colorFalloffPower) * (1.0 + spotAmount * disk.hotSpot.temperatureBoost);
     const Real tObs = gFactor * tEmit;
 
     if (disk.debugTemperatureView) {
@@ -100,7 +123,10 @@ __device__ inline Vec3 shadeDisk(Real x, Real y, Real r, const BlackHoleParams& 
     }
 
     const Real g2 = gFactor * gFactor;
-    const Real intensity = disk.brightnessScale * flux * g2 * g2; // g^4: relativistic beaming
+    // g^4: relativistic beaming. The hot spot's own brightness boost rides
+    // on top of (and so still gets multiplied by) that same beaming, same
+    // as it would for a real bright clump of orbiting material.
+    const Real intensity = disk.brightnessScale * flux * g2 * g2 * (1.0 + spotAmount * disk.hotSpot.brightnessBoost);
 
     // Real blackbody colors are quite desaturated (most of the visible
     // temperature range reads as near-white), which reads as flat/gray on
@@ -118,6 +144,22 @@ __device__ inline Vec3 shadeDisk(Real x, Real y, Real r, const BlackHoleParams& 
     return Vec3(saturated.x < 0.0 ? 0.0 : saturated.x, saturated.y < 0.0 ? 0.0 : saturated.y,
                 saturated.z < 0.0 ? 0.0 : saturated.z) *
            intensity;
+}
+
+// A thin bright ring right at the ISCO -- visible even with the disk
+// itself off, as a reference for where stable circular orbits stop
+// existing. Not physically radiant (there's no claim real material glows
+// there), so it bypasses the temperature/redshift pipeline entirely and
+// just returns a fixed marker color when the crossing radius falls within
+// a thin band of the inner edge.
+__device__ inline bool tryShadeIscoMarker(Real rc, const DiskParams& disk, Vec3& outColor) {
+    if (!disk.showIscoMarker) return false;
+    const Real width = disk.innerRadius * 0.015;
+    if (fabs(rc - disk.innerRadius) < width) {
+        outColor = Vec3(0.35, 0.95, 1.0);
+        return true;
+    }
+    return false;
 }
 
 } // namespace bh
