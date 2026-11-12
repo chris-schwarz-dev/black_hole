@@ -882,3 +882,25 @@ path; single-hole renders are clean. The old flat background hid this, and
 the detailed texture exposes it. Candidate cause: the finite-difference
 metric derivatives in `multi_black_hole.hpp` interacting with adaptive step
 control. Worth looking at separately.
+
+## 23. On-screen controls box, smaller default disk
+
+- **Controls overlay** (`F1` toggles, `BH_HELP=0` starts hidden): a
+  translucent box in the top-left listing the key bindings, drawn by
+  `GLWindow::drawOverlay()` with legacy GL on top of the frame at native
+  window resolution. Text comes from `src/third_party/stb_easy_font.h`
+  (Sean Barrett, public domain / MIT), which builds glyphs from untextured
+  quads, so there's no font texture or new dependency. Because it's drawn
+  in the window, not into the rendered buffer, it stays sharp under dynamic
+  resolution and never appears in F12 screenshots or PPM dumps.
+- **Disk outer radius 10x -> 5x ISCO** (60M -> 30M at a = 0). With the
+  camera pulled back to frame the whole disk (1.75x outer radius), 10x made
+  the hole tiny. This doesn't make the disk any less physical: the outer
+  edge was always an arbitrary truncation (real disks extend hundreds to
+  ~1e5 M). The inner edge (ISCO) and everything near the hole -- lensing,
+  beaming, redshift -- are unchanged. For a thin disk (flux ~ r^-3 (1 -
+  sqrt(r_isco/r))) the region inside 5x ISCO already emits ~58% of the
+  total luminosity (10x: ~76%), and the 30-60M annulus was the dim
+  dark-brown outskirts. 5x still shows the full white-to-orange color
+  gradient that motivated 10x in section 16. Default camera now starts at
+  ~52M.

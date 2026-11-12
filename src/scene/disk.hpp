@@ -35,7 +35,7 @@ struct HotSpot {
 
 struct DiskParams {
     Real innerRadius = 6.0;   // set from the spin-dependent ISCO -- see applyIscoDefault()
-    Real outerRadius = 60.0;  // set as a multiple of innerRadius -- see applyIscoDefault()
+    Real outerRadius = 30.0;  // set as a multiple of innerRadius -- see applyIscoDefault()
     Real peakTemperatureK = 7000.0;
     // Tuned against the now-normalized diskFluxShape() (peaks at 1.0, see
     // render/disk_shading.cuh) -- expect some blown-out white right at the
@@ -80,9 +80,14 @@ inline void applyIscoDefault(DiskParams& disk, const BlackHoleParams& bh) {
     disk.innerRadius = iscoRadius(bh);
     // A disk only 2-3x its own inner radius wide doesn't leave enough room
     // for the temperature profile to visibly cool toward the outer edge
-    // (see the colorFalloffPower comment above) -- 10x gives a real
-    // gradient across the visible disk instead of a uniformly bright ring.
-    disk.outerRadius = disk.innerRadius * 10.0;
+    // (see the colorFalloffPower comment above). 10x (the original choice)
+    // made the hole look tiny once the camera was pulled back to frame the
+    // whole disk; 5x still shows the full white-to-orange gradient. The
+    // outer edge is a free truncation either way -- real disks extend
+    // hundreds to ~1e5 M -- and the thin-disk flux falls off as ~r^-3, so
+    // the inner 5x ISCO already carries ~58% of the total luminosity
+    // (10x: ~76%). See DESIGN.md section 23.
+    disk.outerRadius = disk.innerRadius * 5.0;
     disk.hotSpot.radius = disk.innerRadius * 1.5;
 }
 

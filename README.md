@@ -46,6 +46,7 @@ Prints its control scheme on startup:
 - **I** — toggle a thin marker ring at the ISCO (works even with the disk off)
 - **H** — toggle a bright orbiting hot spot embedded in the disk
 - **F12** — save a screenshot (`screenshot_NNN.ppm` in the working directory)
+- **F1** — show/hide the on-screen controls box (shown by default; `BH_HELP=0` starts with it hidden)
 - **Esc** — quit
 
 The renderer uses dynamic resolution scaling: it drops to ~45% linear
@@ -72,7 +73,7 @@ camera control responsive on hardware far from real-time.
 - `BH_HOT_SPOT=1` — start with the disk hot spot on.
 - `BH_DISK_OFF=1` — disable the disk(s) at startup.
 - `BH_DISK_OUTER=<M>`, `BH_DISK_TEMP=<Kelvin>`, `BH_DISK_BRIGHTNESS=<scale>`
-  — tune hole 0's disk (default outer radius is 10x its ISCO; default peak
+  — tune hole 0's disk (default outer radius is 5x its ISCO; default peak
   temperature 7000K — see DESIGN.md section 16 for how these were tuned).
 - `BH_DEBUG_DISK_TEMP=1` — diagnostic: render the disk's observed
   temperature directly as grayscale (white = peak) instead of color, useful

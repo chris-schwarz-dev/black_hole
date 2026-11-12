@@ -6,6 +6,10 @@
 // on screen. See DESIGN.md section 8 for why this is a plain texture upload
 // rather than true CUDA-GL interop.
 
+#include <string>
+#include <utility>
+#include <vector>
+
 struct GLFWwindow;
 
 namespace bh {
@@ -28,8 +32,17 @@ public:
     // Seconds since the window was created (wraps glfwGetTime()).
     double timeSeconds() const;
 
+    // Help overlay: a translucent box in the top-left corner listing
+    // (key, description) rows under a title, drawn at native window
+    // resolution on top of the frame (so it stays crisp under dynamic
+    // resolution scaling, and never ends up in screenshots/PPM dumps, which
+    // are taken from the rendered buffer, not the window).
+    void setOverlay(std::string title, std::vector<std::pair<std::string, std::string>> rows);
+    void setOverlayVisible(bool visible) { overlayVisible_ = visible; }
+    bool overlayVisible() const { return overlayVisible_; }
+
     // Uploads a tightly-packed RGBA8 buffer (row 0 = top of image) and
-    // presents it, scaled to fill the current framebuffer.
+    // presents it, scaled to fill the current framebuffer, plus the overlay.
     void presentFrame(const unsigned char* rgba, int width, int height);
 
     // Escape hatch for input polling (key state, cursor mode/position):
@@ -39,11 +52,15 @@ public:
 
 private:
     void ensureTextureSize(int width, int height);
+    void drawOverlay(int fbWidth, int fbHeight);
 
     GLFWwindow* window_ = nullptr;
     unsigned int textureId_ = 0;
     int textureWidth_ = 0;
     int textureHeight_ = 0;
+    std::string overlayTitle_;
+    std::vector<std::pair<std::string, std::string>> overlayRows_;
+    bool overlayVisible_ = true;
 };
 
 } // namespace bh

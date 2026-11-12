@@ -158,7 +158,7 @@ struct CameraController {
 struct InputEvents {
     double scrollDelta = 0.0;
     bool spinDown = false, spinUp = false, diskToggle = false, orbitToggle = false;
-    bool mouseToggle = false, screenshot = false;
+    bool mouseToggle = false, screenshot = false, helpToggle = false;
     bool bendLightToggle = false, gravRedshiftToggle = false, dopplerRedshiftToggle = false;
     bool iscoMarkerToggle = false, hotSpotToggle = false;
 };
@@ -184,6 +184,7 @@ void keyCallback(GLFWwindow* w, int key, int /*scancode*/, int action, int /*mod
         case GLFW_KEY_O: events->orbitToggle = true; break;
         case GLFW_KEY_M: events->mouseToggle = true; break;
         case GLFW_KEY_F12: events->screenshot = true; break;
+        case GLFW_KEY_F1: events->helpToggle = true; break;
         case GLFW_KEY_1: events->bendLightToggle = true; break;
         case GLFW_KEY_2: events->gravRedshiftToggle = true; break;
         case GLFW_KEY_3: events->dopplerRedshiftToggle = true; break;
@@ -293,6 +294,7 @@ int main() {
         "  2     toggle gravitational redshift      3  toggle Doppler redshift/beaming\n"
         "  I     toggle ISCO marker ring             H  toggle disk hot spot\n"
         "  F12   save a screenshot (screenshot_NNN.ppm, this directory)\n"
+        "  F1    show/hide the on-screen controls box\n"
         "  Esc   quit\n");
 
     constexpr int kInitWidth = 1280;
@@ -307,6 +309,23 @@ int main() {
     glfwSetWindowUserPointer(window.nativeHandle(), &inputEvents);
     glfwSetKeyCallback(window.nativeHandle(), keyCallback);
     glfwSetScrollCallback(window.nativeHandle(), scrollCallback);
+
+    // On-screen controls box (same list as the console printout above).
+    window.setOverlay("CONTROLS  (F1 to hide)", {
+        {"W A S D / Space / Ctrl", "move  (hold Shift = faster)"},
+        {"Scroll wheel", "zoom"},
+        {"M", "mouse-look on/off"},
+        {"[  /  ]", "black hole spin -/+"},
+        {"K", "accretion disk on/off"},
+        {"O", "orbital motion (2-3 holes)"},
+        {"1", "light bending on/off"},
+        {"2  /  3", "gravitational / Doppler redshift"},
+        {"I", "ISCO marker ring"},
+        {"H", "disk hot spot"},
+        {"F12", "save screenshot"},
+        {"Esc", "quit"},
+    });
+    if (const char* v = std::getenv("BH_HELP")) window.setOverlayVisible(std::atoi(v) != 0);
 
     // Buffers are sized to the window's framebuffer (the most pixels we'll
     // ever need), but a given frame may render fewer than that -- see the
@@ -407,12 +426,12 @@ int main() {
     }
 
     // Single-hole default framing: the (30,0,7) start position sat *inside*
-    // the disk's outer radius (60M by default), so most of the disk was out
+    // the disk's outer radius (then 60M), so most of the disk was out
     // of frame. Pull back along the same line of sight (same yaw, so the
     // same ~12-degree inclination and look) to a distance that fits the
     // whole disk, plus its lensed far side arching over the shadow, in the
     // default 50-degree FOV. 1.75x outer radius was checked by rendering:
-    // 1.58x (95M) already touches the left/right frame edges at 16:9, so
+    // 1.58x already touches the left/right frame edges at 16:9, so
     // this leaves margin for other window shapes. Explicit BH_CAM_X/Y/Z
     // overrides still win.
     if (scene.count == 1 && !std::getenv("BH_CAM_X") && !std::getenv("BH_CAM_Y") && !std::getenv("BH_CAM_Z")) {
@@ -557,6 +576,9 @@ int main() {
             std::printf("[black_hole] disk hot spot %s\n", nowOn ? "on" : "off");
         }
         inputEvents.hotSpotToggle = false;
+
+        if (inputEvents.helpToggle) window.setOverlayVisible(!window.overlayVisible());
+        inputEvents.helpToggle = false;
 
         const bool takeScreenshot = inputEvents.screenshot;
         inputEvents.screenshot = false;
