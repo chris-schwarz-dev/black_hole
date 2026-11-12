@@ -406,6 +406,23 @@ int main() {
         for (int i = 0; i < scene.count; ++i) scene.holes[i].disk.hotSpot.enabled = std::atoi(v) != 0;
     }
 
+    // Single-hole default framing: the (30,0,7) start position sat *inside*
+    // the disk's outer radius (60M by default), so most of the disk was out
+    // of frame. Pull back along the same line of sight (same yaw, so the
+    // same ~12-degree inclination and look) to a distance that fits the
+    // whole disk, plus its lensed far side arching over the shadow, in the
+    // default 50-degree FOV. 1.75x outer radius was checked by rendering:
+    // 1.58x (95M) already touches the left/right frame edges at 16:9, so
+    // this leaves margin for other window shapes. Explicit BH_CAM_X/Y/Z
+    // overrides still win.
+    if (scene.count == 1 && !std::getenv("BH_CAM_X") && !std::getenv("BH_CAM_Y") && !std::getenv("BH_CAM_Z")) {
+        const double distance = 1.75 * scene.holes[0].disk.outerRadius;
+        const double cy = std::cos(controller.yaw), sy = std::sin(controller.yaw);
+        const double cp = std::cos(controller.pitch), sp = std::sin(controller.pitch);
+        const bh::Vec3 forward(sy * cp, sp, -cy * cp); // same convention as CameraController::applyTo
+        controller.position = forward * -distance;
+    }
+
     // Background sky: point stars are compiled in; the NASA Milky Way
     // texture is an optional asset (tools/fetch_milkyway.py). See
     // render/background.cuh and DESIGN.md section 22.
