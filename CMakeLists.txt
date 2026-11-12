@@ -20,9 +20,14 @@ add_executable(black_hole
   src/app/main.cpp
   src/display/window.cpp
   src/render/raytracer.cu
+  src/render/sky_texture.cpp
 )
 
 target_include_directories(black_hole PRIVATE src)
+
+# Optional runtime assets (the NASA Milky Way texture, tools/fetch_milkyway.py)
+# are looked up here by default; BH_SKY_TEXTURE overrides at runtime.
+target_compile_definitions(black_hole PRIVATE BH_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
 
 # --extended-lambda: the render kernel passes a device lambda into the
 # generic rk4Step<>/rkf45Step<> templates.

@@ -31,7 +31,7 @@ constexpr Real kRelTolerance = 1e-8; // error tolerance, scaled by distance from
 // multiHoleGeodesicRHS in metric/geodesic.hpp for why a runtime branch here
 // was a real performance trap, not a hypothetical one.
 template <bool SingleHole>
-__global__ void raytraceKernel(unsigned char* rgba, int width, int height,
+__global__ void raytraceKernel(float4* hdr, float4* escapeDir, int width, int height,
                                 RenderCameraParams cam, Scene scene, PlanetSystem planets,
                                 PhysicsToggles toggles) {
     const int px = blockIdx.x * blockDim.x + threadIdx.x;
@@ -283,12 +283,98 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
         color = planetColor;
     } else if (hitDisk) {
         color = diskColor;
-    } else if (!captured) {
-        // Far from every hole (escape radius = 60M, f ~ 2M/r ~ 3%)
-        // spacetime is close enough to flat that dx^i/dlambda ~= p^i ~=
-        // p_i; good enough to pick a background direction, not used for
-        // anything quantitative.
-        color = sampleBackground(Vec3(s.px, s.py, s.pz));
+    }
+    const int pix = py * width + px;
+    hdr[pix] = make_float4(static_cast<float>(color.x), static_cast<float>(color.y), static_cast<float>(color.z), 0.0f);
+
+    // Escaped rays: hand the direction to the composite pass, which needs
+    // neighboring pixels' directions to know each pixel's sky footprint
+    // (render/background.cuh). Far from every hole (escape radius 250M,
+    // f ~ 2M/r < 1%) spacetime is close enough to flat that dx^i/dlambda
+    // ~= p^i ~= p_i; good enough to pick a background direction.
+    if (!captured && !hitDisk && !hitPlanet) {
+        const Vec3 d = worldToEquatorial(Vec3(s.px, s.py, s.pz)).normalized();
+        escapeDir[pix] = make_float4(static_cast<float>(d.x), static_cast<float>(d.y), static_cast<float>(d.z), 1.0f);
+    } else {
+        escapeDir[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+// Pixel's escape direction, or false if that ray didn't escape / is off-screen.
+__device__ inline bool loadDir(const float4* escapeDir, int width, int height, int x, int y, Vec3& out) {
+    if (x < 0 || y < 0 || x >= width || y >= height) return false;
+    const float4 e = escapeDir[y * width + x];
+    if (e.w == 0.0f) return false;
+    out = Vec3(e.x, e.y, e.z);
+    return true;
+}
+
+// One column of the footprint Jacobian: change of escape direction per
+// one-pixel step along an axis. Takes the *smaller* of the forward and
+// backward differences rather than a central difference, so a pixel next
+// to an image discontinuity (the two sides of the photon ring see
+// completely different parts of the sky) isn't treated as hugely
+// demagnified.
+__device__ inline bool footprintAxis(const float4* escapeDir, int width, int height, int x, int y,
+                                     int stepX, int stepY, const Vec3& d, Vec3& out) {
+    Vec3 fwd, bwd;
+    const bool hasF = loadDir(escapeDir, width, height, x + stepX, y + stepY, fwd);
+    const bool hasB = loadDir(escapeDir, width, height, x - stepX, y - stepY, bwd);
+    if (!hasF && !hasB) return false;
+    const Vec3 df = hasF ? fwd - d : Vec3(0, 0, 0);
+    const Vec3 db = hasB ? d - bwd : Vec3(0, 0, 0);
+    if (hasF && hasB) {
+        out = df.dot(df) <= db.dot(db) ? df : db;
+    } else {
+        out = hasF ? df : db;
+    }
+    // Project into the tangent plane at d.
+    out = out - d * out.dot(d);
+    return true;
+}
+
+__global__ void compositeKernel(unsigned char* rgba, const float4* hdr, const float4* escapeDir,
+                                int width, int height, RenderCameraParams cam, SkyParams sky) {
+    const int px = blockIdx.x * blockDim.x + threadIdx.x;
+    const int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= width || py >= height) {
+        return;
+    }
+    const int pix = py * width + px;
+    const float4 h = hdr[pix];
+    Vec3 color(h.x, h.y, h.z);
+
+    Vec3 d;
+    if (loadDir(escapeDir, width, height, px, py, d)) {
+        // Unlensed pixel solid angle (pinhole: shrinks as cos^3 off-axis)
+        // and the fixed reference one the exposure is defined against.
+        const Real pixAngle = 2.0 * cam.tanHalfFov / height;
+        const Real ndcX = (2.0 * (px + 0.5) / width - 1.0) * cam.tanHalfFov * cam.aspect;
+        const Real ndcY = (1.0 - 2.0 * (py + 0.5) / height) * cam.tanHalfFov;
+        const Real cosOff = 1.0 / sqrt(ndcX * ndcX + ndcY * ndcY + 1.0);
+        const Real omegaFlat = pixAngle * pixAngle * cosOff * cosOff * cosOff;
+        const Real refAngle = 2.0 * cam.tanHalfFov / 1080.0;
+        const Real omegaRef = refAngle * refAngle;
+
+        Vec3 jx, jy;
+        const bool hasX = footprintAxis(escapeDir, width, height, px, py, 1, 0, d, jx);
+        const bool hasY = footprintAxis(escapeDir, width, height, px, py, 0, 1, d, jy);
+        // Missing neighbors (pixel at the edge of the shadow/disk, or an
+        // isolated escaped pixel): fall back to an isotropic footprint of
+        // the unlensed pixel size, perpendicular to whatever axis we have.
+        const Real flatLen = pixAngle * cosOff;
+        if (!hasX || !hasY) {
+            Vec3 known = hasX ? jx : (hasY ? jy : Vec3(0, 0, 0));
+            if (known.dot(known) < 1e-30) {
+                const Vec3 seed = fabs(d.z) < 0.9 ? Vec3(0, 0, 1) : Vec3(1, 0, 0);
+                known = d.cross(seed).normalized() * flatLen;
+            }
+            const Vec3 perp = d.cross(known).normalized() * sqrt(known.dot(known));
+            if (!hasX && !hasY) { jx = known; jy = perp; }
+            else if (!hasX) { jx = perp; }
+            else { jy = perp; }
+        }
+        color = color + sampleBackground(d, jx, jy, omegaRef, omegaFlat, sky);
     }
 
     // Tone-map on luminance and rescale all three channels by the same
@@ -310,7 +396,7 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
     }
     const Vec3 toned = color * toneScale;
 
-    const int idx = (py * width + px) * 4;
+    const int idx = pix * 4;
     auto toByte = [](Real c) -> unsigned char {
         c = c < 0.0 ? 0.0 : (c > 1.0 ? 1.0 : c);
         c = pow(c, 1.0 / 2.2); // linear light -> gamma-encoded for display
@@ -326,14 +412,30 @@ __global__ void raytraceKernel(unsigned char* rgba, int width, int height,
 
 void renderFrame(unsigned char* d_rgba, int width, int height,
                   const RenderCameraParams& cam, const Scene& scene, const PlanetSystem& planets,
-                  const PhysicsToggles& toggles, cudaStream_t stream) {
+                  const PhysicsToggles& toggles, const SkyParams& sky, cudaStream_t stream) {
+    // Intermediate buffers for the two-pass render (geodesics -> HDR color
+    // + escape direction, then sky compositing + tone mapping). Grown on
+    // demand, kept for the life of the process.
+    static float4* d_hdr = nullptr;
+    static float4* d_escapeDir = nullptr;
+    static size_t capacity = 0;
+    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (pixels > capacity) {
+        cudaFree(d_hdr);
+        cudaFree(d_escapeDir);
+        cudaMalloc(&d_hdr, pixels * sizeof(float4));
+        cudaMalloc(&d_escapeDir, pixels * sizeof(float4));
+        capacity = pixels;
+    }
+
     const dim3 block(16, 16);
     const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
     if (scene.count <= 1) {
-        raytraceKernel<true><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene, planets, toggles);
+        raytraceKernel<true><<<grid, block, 0, stream>>>(d_hdr, d_escapeDir, width, height, cam, scene, planets, toggles);
     } else {
-        raytraceKernel<false><<<grid, block, 0, stream>>>(d_rgba, width, height, cam, scene, planets, toggles);
+        raytraceKernel<false><<<grid, block, 0, stream>>>(d_hdr, d_escapeDir, width, height, cam, scene, planets, toggles);
     }
+    compositeKernel<<<grid, block, 0, stream>>>(d_rgba, d_hdr, d_escapeDir, width, height, cam, sky);
 }
 
 } // namespace bh

@@ -788,3 +788,97 @@ matters more here:
   measurement is the evidence for prioritizing them sooner rather than
   strictly waiting for the §9 Phase 7 slot, since 12s/frame is too slow even
   for comfortable interactive *testing*, let alone real-time use.
+
+## 22. Background sky rebuilt: real point-source stars + NASA Milky Way
+
+Feedback: "why do the stars look so bad -- why can't we just use NASA
+images?" Diagnosis of the section 17 starfield, all in `background.cuh`:
+
+- **Every star was a flat, hard-edged disc** of fixed angular radius
+  (0.0028 rad, a few pixels at the default view). A pixel either fell inside
+  the nearest star's disc and got its full color, or got nothing: coins,
+  not points, with aliased edges that shimmered under dynamic resolution.
+- **Magnitude set the disc's color, not its total light**, so mag 0 clipped
+  to a white blob and mag 6 (0.024) barely cleared the 0.01 ambient. All
+  stars were the same size, and only the nearest star counted (no
+  accumulation).
+- **Too sparse**: ~5k naked-eye stars and no diffuse Milky Way, which is
+  most of what makes real sky images look rich.
+- **The sky was mirror-imaged.** The mapping phi = atan2(z, x) with pole = +Y
+  is an axis swap, i.e. a reflection; render space is right-handed (camera
+  right = forward x up). Fixed with eq = (X, -Z, Y), a proper rotation.
+  Verified by rendering toward Orion with north up and comparing to NASA's
+  reference map: Betelgeuse upper-left of the belt, Rigel lower-right,
+  Pleiades/Hyades upper-right, as on the real sky.
+
+**Why not just a NASA texture?** It's the standard approach and is now half
+of the answer, but a texture alone has a specific failure mode here. Strong
+lensing near the shadow magnifies a tiny patch of sky enormously, so a
+texture's baked-in stars blow up into blurry blobs (same for scroll-zoom),
+and where lensing compresses the sky it aliases without proper filtering.
+So the work is split:
+
+- **Diffuse Milky Way: NASA SVS "Deep Star Maps 2020"**
+  (svs.gsfc.nasa.gov/4851), the "milkyway" layer: the full Hipparcos-2 +
+  Tycho-2 + Gaia DR2 map with the Hipparcos/Tycho stars removed. It's
+  smooth, so magnification just looks like magnified nebulosity.
+  `tools/fetch_milkyway.py` downloads the EXR and reorients it (NASA: RA 0h
+  centered, increasing left; ours: RA increasing right from column 0). It
+  converts to radiance in **magnitude-0-star flux per steradian**, builds
+  box-filtered mipmaps, and writes a trivial `.bhsky` file (no EXR
+  dependency in C++). `render/sky_texture.cpp` uploads it as a CUDA
+  mipmapped half4 texture with trilinear + 16x anisotropic filtering.
+  **Calibration**: NASA's values are linear but in arbitrary units. I
+  measured against the matching "hiptyc" bright-star layer: summing
+  luminance x texel solid angle around ~600 HYG stars of mag 3-7 gives a
+  consistent 2.5-2.7e-4 x 10^(-0.4 mag) across bins. Brighter stars read low
+  because NASA clips them at 1.0. Sanity check: the whole diffuse layer then
+  totals ~130 mag-0 stars' worth of light, vs ~156 for the catalog stars.
+- **Point stars: HYG catalog down to mag 9** (~83k stars, filling the
+  Hipparcos gap the NASA layer leaves), stored as equatorial unit vectors +
+  flux + B-V.
+
+**Two-pass render.** `raytraceKernel` now writes HDR color + the escape
+direction per pixel; a new `compositeKernel` adds the sky and tone-maps.
+The second pass exists because the sky needs each pixel's **footprint**: the
+Jacobian of escape direction w.r.t. screen position, from neighboring
+pixels' directions. Each axis takes the smaller of the forward and backward
+differences, so pixels next to an image discontinuity across the photon
+ring aren't mistaken for extreme demagnification. Where neighbors didn't
+escape, it falls back to an isotropic unlensed footprint. That one Jacobian
+drives both layers:
+
+- Stars: each star's sky offset is mapped into screen pixels through the
+  inverse Jacobian and evaluated against a fixed screen-space profile. The
+  profile is a Gaussian core with sigma 0.6 px plus 10% of the flux in a
+  4x-wider halo, so bright stars read bigger, as through real optics.
+  Brightness = flux x (reference pixel solid angle / this pixel's sky solid
+  angle) = flux x magnification, capped at 100x at the critical curve.
+  Strongly anisotropic footprints along the Einstein ring stretch stars into
+  arcs with no special-casing. The grid search radius now follows the
+  footprint and widens in phi toward the poles (the old fixed 3x3-cell
+  neighborhood missed stars there).
+- Milky Way: sampled with `tex2DGrad` using the footprint's uv derivatives,
+  so the mip level and anisotropy follow the lensing. No magnification
+  factor: lensing conserves surface brightness.
+
+**Exposure model**: pixel value = exposure x (flux per reference pixel),
+with reference pixel = (2 tan(fov/2)/1080)^2 sr. That's independent of
+window size and dynamic resolution; zooming in dims diffuse light relative
+to stars, like a real camera. At the physically calibrated ratio the Milky
+Way is barely visible, as to the naked eye, so `milkyWayGain` (default 6) is
+an explicit, documented "long exposure" stretch. Defaults (exposure 40,
+gain 6) were tuned by eye on three views: Orion, the galactic center
+directly behind the hole, and the default disk view.
+
+**Measured**: no fps change at 1280x720 on the 3050 Ti (0.49 -> 0.52 fps in
+the default view, within noise). The composite pass is negligible next to
+geodesic integration.
+
+**Found, not fixed**: with 2-3 holes, faint concentric ripples appear in the
+Milky Way texture around each hole. They come from small discontinuities in
+escape direction between neighboring pixels in the multi-hole integrator
+path; single-hole renders are clean. The old flat background hid this, and
+the detailed texture exposes it. Candidate cause: the finite-difference
+metric derivatives in `multi_black_hole.hpp` interacting with adaptive step
+control. Worth looking at separately.

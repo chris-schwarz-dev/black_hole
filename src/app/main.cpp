@@ -7,6 +7,7 @@
 #include "display/window.hpp"
 #include "metric/kerr_schild.hpp"
 #include "render/raytracer.cuh"
+#include "render/sky_texture.hpp"
 #include "scene/camera.hpp"
 #include "scene/cinematic_path.hpp"
 #include "scene/physics_toggles.hpp"
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace {
 
@@ -196,7 +198,7 @@ void keyCallback(GLFWwindow* w, int key, int /*scancode*/, int action, int /*mod
 // limited by interactive frame rate the way the windowed mode is. See
 // scene/cinematic_path.hpp and DESIGN.md section 19.
 void runCinematicSequence(const char* outputDir, const bh::Scene& sceneIn, const bh::PlanetSystem& planets,
-                           const bh::PhysicsToggles& toggles, int width, int height, double fps,
+                           const bh::PhysicsToggles& toggles, const bh::SkyParams& sky, int width, int height, double fps,
                            double orbitSecondsOverride, double zoomSecondsOverride, double fovRadians) {
     bh::Scene scene = sceneIn; // local mutable copy -- hot spot phase advances with virtual time below
     bh::CinematicPath path = bh::CinematicPath::forScene(scene, fovRadians);
@@ -240,7 +242,7 @@ void runCinematicSequence(const char* outputDir, const bh::Scene& sceneIn, const
         renderCam.tanHalfFov = std::tan(fovRadians * 0.5);
         renderCam.aspect = static_cast<double>(width) / static_cast<double>(height);
 
-        bh::renderFrame(d_rgba, width, height, renderCam, scene, planets, toggles, /*stream=*/0);
+        bh::renderFrame(d_rgba, width, height, renderCam, scene, planets, toggles, sky, /*stream=*/0);
         checkCuda(cudaMemcpy(h_rgba, d_rgba, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H (cinematic)");
 
         char framePath[600];
@@ -404,6 +406,25 @@ int main() {
         for (int i = 0; i < scene.count; ++i) scene.holes[i].disk.hotSpot.enabled = std::atoi(v) != 0;
     }
 
+    // Background sky: point stars are compiled in; the NASA Milky Way
+    // texture is an optional asset (tools/fetch_milkyway.py). See
+    // render/background.cuh and DESIGN.md section 22.
+    bh::SkyTexture skyTexture;
+    bh::SkyParams sky;
+    {
+        const std::string skyPath = bh::findDefaultSkyTexture();
+        if (skyPath.empty()) {
+            std::printf("[black_hole] no Milky Way texture found -- stars only. Run tools/fetch_milkyway.py "
+                        "(see README) to add NASA's Milky Way background.\n");
+        } else if (skyTexture.load(skyPath)) {
+            sky.milkyWay = skyTexture.texture();
+        }
+    }
+    if (const char* v = std::getenv("BH_SKY_EXPOSURE")) sky.exposure = static_cast<float>(std::atof(v));
+    if (const char* v = std::getenv("BH_MILKY_WAY_GAIN")) sky.milkyWayGain = static_cast<float>(std::atof(v));
+    if (const char* v = std::getenv("BH_STAR_PSF")) sky.starPsfPixels = static_cast<float>(std::atof(v));
+    if (const char* v = std::getenv("BH_STARS")) sky.stars = std::atoi(v) != 0;
+
     // Cinematic mode: render a scripted flythrough to a PPM sequence instead
     // of opening the interactive loop at all -- see scene/cinematic_path.hpp
     // and DESIGN.md section 19 for why a scripted, offline-rendered path is
@@ -418,7 +439,7 @@ int main() {
         const double cinFov = std::getenv("BH_FOV_DEGREES")
                                    ? std::atof(std::getenv("BH_FOV_DEGREES")) * 3.14159265358979323846 / 180.0
                                    : 0.8727;
-        runCinematicSequence(dir, scene, planets, toggles, cinWidth, cinHeight, cinFps, cinOrbit, cinZoom, cinFov);
+        runCinematicSequence(dir, scene, planets, toggles, sky, cinWidth, cinHeight, cinFps, cinOrbit, cinZoom, cinFov);
         return 0;
     }
 
@@ -571,7 +592,7 @@ int main() {
         // this way rounding from the int cast never introduces a stretch.
         renderCam.aspect = static_cast<double>(bufWidth) / static_cast<double>(bufHeight);
 
-        bh::renderFrame(d_rgba, renderWidth, renderHeight, renderCam, scene, planets, toggles, /*stream=*/0);
+        bh::renderFrame(d_rgba, renderWidth, renderHeight, renderCam, scene, planets, toggles, sky, /*stream=*/0);
         const size_t bytes = static_cast<size_t>(renderWidth) * static_cast<size_t>(renderHeight) * 4;
         checkCuda(cudaMemcpy(h_rgba, d_rgba, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
 

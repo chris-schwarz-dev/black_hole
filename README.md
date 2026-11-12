@@ -98,20 +98,50 @@ it pole-on, not edge-on — the default camera position is already off-axis
 for the classic inclined look (see DESIGN.md section 13's notes on getting
 this wrong the first time, and section 17 for the roll fix).
 
-### Background stars
+### Background sky (stars + NASA Milky Way)
 
-The starfield (`src/render/star_catalog_data.cuh`) is generated from the
-real [HYG star database](https://github.com/astronexus/HYG-Database)
-(Hipparcos + Yale Bright Star + Gliese catalogs) via `tools/gen_stars.py`,
-filtered to naked-eye-visible stars (mag ≤ 6.0, ~5070 stars) with real
-positions and colors. **That data is CC BY-SA 4.0, not public domain** —
-`star_catalog_data.cuh`'s header comment carries the required attribution;
-keep it if the file is copied elsewhere, and check CC BY-SA terms before
-redistributing the project with this file included. Regenerate with:
-```sh
-curl -sL -o /tmp/hygdata.csv https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/CURRENT/hygdata_v41.csv
-python3 tools/gen_stars.py /tmp/hygdata.csv src/render/star_catalog_data.cuh
-```
+Two layers on one physical brightness scale (DESIGN.md section 22):
+
+- **Point stars** (`src/render/star_catalog_data.cuh`, compiled in): the
+  real [HYG star database](https://github.com/astronexus/HYG-Database)
+  (Hipparcos + Yale Bright Star + Gliese) down to magnitude 9 (~83k stars),
+  with real positions and colors. Each star is drawn as an image about one
+  pixel wide whose brightness follows its magnitude and the lensing
+  magnification. **That data is CC BY-SA 4.0, not public domain**:
+  `star_catalog_data.cuh`'s header comment carries the required attribution.
+  Keep it if the file is copied elsewhere, and check CC BY-SA terms before
+  redistributing the project with this file included. Regenerate with:
+  ```sh
+  curl -sL -o /tmp/hygdata.csv https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/CURRENT/hygdata_v41.csv
+  python3 tools/gen_stars.py /tmp/hygdata.csv src/render/star_catalog_data.cuh   # optional 3rd arg: mag limit (default 9)
+  ```
+- **Milky Way** (optional asset, not in git): the Milky Way layer of NASA's
+  [Deep Star Maps 2020](https://svs.gsfc.nasa.gov/4851) (Hipparcos-2 +
+  Tycho-2 + Gaia DR2). NASA removes the Hipparcos/Tycho stars from this
+  layer, and the point-star layer draws those instead. Credit: NASA/Goddard
+  Space Flight Center Scientific Visualization Studio; Gaia DR2:
+  ESA/Gaia/DPAC. Download and convert once (needs `numpy` and `OpenEXR`):
+  ```sh
+  uv run --with numpy --with OpenEXR tools/fetch_milkyway.py --size 8k
+  # or: pip install numpy OpenEXR && python3 tools/fetch_milkyway.py --size 8k
+  ```
+  This writes `assets/milkyway_8k.bhsky` (~270 MB, ~360 MB of GPU memory
+  with mipmaps). `--size 16k` is sharper when zoomed in (~1.4 GB of GPU
+  memory, fine on a 24 GB card); use `4k` for small GPUs. The renderer uses
+  the largest file present, or stars only if there is none.
+
+Sky tuning (env vars):
+
+- `BH_SKY_EXPOSURE=<k>` (default 40): overall sky brightness. A magnitude-0
+  star adds a total pixel value of `k`.
+- `BH_MILKY_WAY_GAIN=<g>` (default 6): extra brightness for the Milky Way
+  relative to the stars. At 1 the ratio is physically calibrated, which makes
+  the Milky Way barely visible, as to the naked eye. The default looks like a
+  long-exposure photo.
+- `BH_STAR_PSF=<pixels>` (default 0.6): width of a star image's core
+  (Gaussian sigma).
+- `BH_STARS=0`: hide the point stars (Milky Way only).
+- `BH_SKY_TEXTURE=<path>`: use a specific `.bhsky` file; empty = none.
 
 ### Cinematic mode (scripted flythrough, no interactive lag)
 
