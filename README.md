@@ -46,7 +46,7 @@ Prints its control scheme on startup:
 - **I** — toggle a thin marker ring at the ISCO (works even with the disk off)
 - **H** — toggle a bright orbiting hot spot embedded in the disk
 - **F12** — save a screenshot (`screenshot_NNN.ppm` in the working directory)
-- **F1** — show/hide the on-screen controls box (shown by default; `BH_HELP=0` starts with it hidden)
+- **F1** — show/hide the on-screen controls box (shown by default; `BH_HELP=0` starts with it hidden; text uses a system TrueType font, DejaVu Sans if installed, or `BH_FONT=/path/to/font.ttf`)
 - **Esc** — quit
 
 The renderer uses dynamic resolution scaling: it drops to ~45% linear

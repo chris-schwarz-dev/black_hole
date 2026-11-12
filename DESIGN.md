@@ -904,3 +904,12 @@ control. Worth looking at separately.
   dark-brown outskirts. 5x still shows the full white-to-orange color
   gradient that motivated 10x in section 16. Default camera now starts at
   ~52M.
+
+**Follow-up: the overlay text was blocky.** Not a resolution problem --
+stb_easy_font draws each glyph as a handful of rectangles on a ~5x7 grid,
+so it's blocky at any size. Replaced with `stb_truetype` (public domain,
+vendored): a system TrueType font (DejaVu Sans, then Ubuntu/Liberation,
+or `BH_FONT`) is rasterized into an alpha texture at exactly the on-screen
+pixel size (window height / 40, so 18px at 720p) and re-baked on resize,
+so glyphs map 1:1 to screen pixels. stb_easy_font stays only as the
+fallback when no font file is found.

@@ -6,6 +6,7 @@
 // on screen. See DESIGN.md section 8 for why this is a plain texture upload
 // rather than true CUDA-GL interop.
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +14,8 @@
 struct GLFWwindow;
 
 namespace bh {
+
+struct FontAtlas; // overlay text (display/window.cpp)
 
 class GLWindow {
 public:
@@ -61,6 +64,7 @@ private:
     std::string overlayTitle_;
     std::vector<std::pair<std::string, std::string>> overlayRows_;
     bool overlayVisible_ = true;
+    std::unique_ptr<FontAtlas> font_; // created lazily on first overlay draw (needs the GL context)
 };
 
 } // namespace bh
