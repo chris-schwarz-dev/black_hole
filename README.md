@@ -4,6 +4,11 @@ A CUDA/C++ ray tracer that renders one to three Kerr (spinning) black holes by i
 
 ![Spinning black hole (a = 0.9) with its accretion disk, seen 10 degrees above the disk plane](docs/images/hero.jpg)
 
+## Authorship (human vs. LLM)
+
+This project was a test of how far Claude (Claude Code) can go. Only about 5 % is based on my own
+knowledge from university; the rest was done by Claude.
+
 ## Overview
 
 Every pixel shoots a ray backward from the camera and integrates it as a light path through the Kerr metric until it falls through the horizon, hits the disk, or escapes to the sky. Nothing is faked with a screen-space distortion: the disk's far side arching over the shadow, the photon ring and the flattened shadow of a spinning hole all come out of the integration. The disk's color comes from a blackbody temperature profile shifted by gravitational redshift and Doppler shift, with relativistic beaming. The sky is the real HYG star catalog (about 83k stars to magnitude 9) plus NASA's Milky Way map, lensed through the same geodesics.
