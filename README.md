@@ -11,6 +11,13 @@ Dev machine: mobile RTX 3050 Ti under WSL2, performance is well below
 real-time there (see DESIGN.md sections 12-13); built and tuned to run
 properly, with much better performance, on a desktop RTX 3090 Ti.
 
+## Authorship (human vs. LLM)
+
+About 95 % of this project was written by Claude (Claude Code); the rest is mine. It is a curiosity
+project: I brought some background in ray tracing and general relativity, and the aim was to see
+what bending light around a black hole looks like and to build an intuition for it. Validation is
+visual only (see `DESIGN.md`), and rendering runs far below real time on my laptop GPU.
+
 ## Build
 
 Requires: CUDA toolkit + `nvcc`, a C++17 compiler, CMake >= 3.24,
@@ -165,3 +172,9 @@ CUDA-GL interop (see `DESIGN.md` section 8) — this also means the compute
 (CUDA) is genuinely GPU-accelerated even though the on-screen blit is done
 in software, which is fine since the blit is trivially cheap next to the
 geodesic-marching workload.
+
+## License
+
+The code is MIT, see [LICENSE](LICENSE). The one exception is the generated star catalog
+`src/render/star_catalog_data.cuh`, which derives from the HYG Database and stays under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); its header comment carries the attribution.
